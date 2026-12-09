@@ -19,6 +19,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.stream.Collectors;
 
 /**
  * Configuration of a {@link HttpClient}
@@ -29,14 +30,24 @@ import java.util.Objects;
 @Unstable
 public class HttpClientConfig {
 
+  /**
+   * Follow alternative service server advertisements = {@code false}
+   */
+  public static final boolean DEFAULT_FOLLOW_ALTERNATIVE_SERVICES = false;
+
+  /**
+   * URI validation of client requests = {@code true}
+   */
+  public static final boolean DEFAULT_VALIDATE_URI = true;
+
   private static List<HttpVersion> toSupportedVersion(HttpVersion version) {
     switch (version) {
       case HTTP_1_0:
         return List.of(HttpVersion.HTTP_1_0);
       case HTTP_1_1:
-        return List.of(HttpVersion.HTTP_1_1);
+        return List.of(HttpVersion.HTTP_1_1, HttpVersion.HTTP_1_0);
       case HTTP_2:
-        return List.of(HttpVersion.HTTP_2, HttpVersion.HTTP_1_1);
+        return List.of(HttpVersion.HTTP_2, HttpVersion.HTTP_1_1, HttpVersion.HTTP_1_0);
       default:
         throw new IllegalArgumentException();
     }
@@ -53,7 +64,7 @@ public class HttpClientConfig {
     return config;
   }
 
-  public static final List<HttpVersion> DEFAULT_SUPPORTED_VERSIONS = List.of(HttpVersion.HTTP_1_1, HttpVersion.HTTP_2);
+  public static final List<HttpVersion> DEFAULT_SUPPORTED_VERSIONS = List.of(HttpVersion.HTTP_1_1, HttpVersion.HTTP_1_0, HttpVersion.HTTP_2);
   public static final long DEFAULT_QUIC_INITIAL_MAX_DATA = 10_485_760L;
   public static final long DEFAULT_QUIC_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL = 1_048_576L;
   public static final long DEFAULT_QUIC_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE = 0L;
@@ -71,9 +82,11 @@ public class HttpClientConfig {
   private Http3ClientConfig http3Config;
   private boolean verifyHost;
   private boolean decompressionEnabled;
+  private boolean validateUri;
   private String defaultHost;
   private int defaultPort;
-  private int maxRedirects;
+  private ClientRedirectConfig redirectConfig;
+  private ClientResolverConfig resolverConfig;
   private ObservabilityConfig observabilityConfig;
   private boolean shared;
   private String name;
@@ -89,13 +102,15 @@ public class HttpClientConfig {
     this.http3Config = null;
     this.verifyHost = HttpClientOptions.DEFAULT_VERIFY_HOST;
     this.decompressionEnabled = HttpClientOptions.DEFAULT_DECOMPRESSION_SUPPORTED;
+    this.validateUri = DEFAULT_VALIDATE_URI;
     this.defaultHost = HttpClientOptions.DEFAULT_DEFAULT_HOST;
     this.defaultPort = HttpClientOptions.DEFAULT_DEFAULT_PORT;
-    this.maxRedirects = HttpClientOptions.DEFAULT_MAX_REDIRECTS;
+    this.redirectConfig = null;
+    this.resolverConfig = null;
     this.observabilityConfig = null;
     this.shared = HttpClientOptions.DEFAULT_SHARED;
     this.name = HttpClientOptions.DEFAULT_NAME;
-    this.followAlternativeServices = HttpClientOptions.DEFAULT_FOLLOW_ALTERNATIVE_SERVICES;
+    this.followAlternativeServices = DEFAULT_FOLLOW_ALTERNATIVE_SERVICES;
   }
 
   public HttpClientConfig(HttpClientConfig other) {
@@ -108,9 +123,11 @@ public class HttpClientConfig {
     this.http3Config = other.http3Config != null ? new Http3ClientConfig(other.http3Config) : null;
     this.verifyHost = other.isVerifyHost();
     this.decompressionEnabled = other.decompressionEnabled;
+    this.validateUri = other.validateUri;
     this.defaultHost = other.defaultHost;
     this.defaultPort = other.defaultPort;
-    this.maxRedirects = other.maxRedirects;
+    this.redirectConfig = other.redirectConfig != null ? new ClientRedirectConfig(other.redirectConfig) : null;
+    this.resolverConfig = other.resolverConfig != null ? new ClientResolverConfig(other.resolverConfig) : null;
     this.observabilityConfig = other.observabilityConfig != null ? new ObservabilityConfig(other.observabilityConfig) : null;
     this.shared = other.shared;
     this.name = other.name;
@@ -126,22 +143,48 @@ public class HttpClientConfig {
         .setTracingPolicy(options.getTracingPolicy());
     }
 
+    ClientRedirectConfig redirectConfig = new ClientRedirectConfig();
+    redirectConfig.setMaxRedirects(options.getMaxRedirects());
+    redirectConfig.setMaxBufferedSize(options.getMaxRedirectBufferedSize());
+    if (options.getCrossOriginRedirectBlockedHeaders() != null) {
+      redirectConfig.setCrossOriginBlockedHeaders(options.getCrossOriginRedirectBlockedHeaders());
+    }
+    if (options.getSameOriginRedirectBlockedHeaders() != null) {
+      redirectConfig.setSameOriginBlockedHeaders(options.getSameOriginRedirectBlockedHeaders());
+    }
+
+    List<HttpVersion> versions;
+    ClientSSLOptions sslOptions = options.getSslOptions();
+    if (sslOptions == null || !sslOptions.isUseAlpn() || sslOptions.getApplicationLayerProtocols().isEmpty()) {
+      versions = new ArrayList<>(toSupportedVersion(options.getProtocolVersion()));
+    } else {
+      versions = sslOptions.getApplicationLayerProtocols()
+        .stream()
+        .map(HttpVersion::fromAlpnName)
+        .collect(Collectors.toList());
+      if (!versions.contains(options.getProtocolVersion())) {
+        throw new IllegalArgumentException("Default HTTP client version " + options.getProtocolVersion() +
+          " does not belong to the ALPN protocol version list " + versions);
+      }
+    }
+
     this.tcpConfig = new TcpClientConfig(options);
     this.quicConfig = defaultQuicConfig();
     this.ssl = options.isSsl();
-    this.versions = new ArrayList<>(toSupportedVersion(options.getProtocolVersion()));
+    this.versions = versions;
     this.http1Config = options.getHttp1Config();
     this.http2Config = options.getHttp2Config();
     this.http3Config = new Http3ClientConfig();
     this.verifyHost = options.isVerifyHost();
     this.decompressionEnabled = options.isDecompressionSupported();
+    this.validateUri = options.isValidateUri();
     this.defaultHost = options.getDefaultHost();
     this.defaultPort = options.getDefaultPort();
-    this.maxRedirects = options.getMaxRedirects();
+    this.redirectConfig = redirectConfig;
     this.observabilityConfig = observabilityConfig;
     this.shared = options.isShared();
     this.name = options.getName();
-    this.followAlternativeServices = options.getFollowAlternativeServices();
+    this.followAlternativeServices = false;
   }
 
   /**
@@ -391,6 +434,26 @@ public class HttpClientConfig {
   }
 
   /**
+   * Is request URI validation enabled?
+   *
+   * @return {@code true} if enabled
+   */
+  public boolean isValidateUri() {
+    return validateUri;
+  }
+
+  /**
+   * Set whether the client validates request URIs, rejecting URIs that cannot be safely encoded in an HTTP message.
+   *
+   * @param validateUri {@code true} if enabled
+   * @return a reference to this, so the API can be used fluently
+   */
+  public HttpClientConfig setValidateUri(boolean validateUri) {
+    this.validateUri = validateUri;
+    return this;
+  }
+
+  /**
    * Get the default host name to be used by this client in requests if none is provided when making the request.
    *
    * @return  the default host name
@@ -432,7 +495,8 @@ public class HttpClientConfig {
    * @return the maximum number of redirection a request can follow
    */
   public int getMaxRedirects() {
-    return maxRedirects;
+    ClientRedirectConfig cfg = redirectConfig;
+    return cfg == null ? HttpClientOptions.DEFAULT_MAX_REDIRECTS : cfg.getMaxRedirects();
   }
 
   /**
@@ -442,7 +506,49 @@ public class HttpClientConfig {
    * @return a reference to this, so the API can be used fluently
    */
   public HttpClientConfig setMaxRedirects(int maxRedirects) {
-    this.maxRedirects = maxRedirects;
+    if (redirectConfig == null) {
+      if (maxRedirects == HttpClientOptions.DEFAULT_MAX_REDIRECTS) {
+        return this;
+      }
+      redirectConfig = new ClientRedirectConfig();
+    }
+    redirectConfig.setMaxRedirects(maxRedirects);
+    return this;
+  }
+
+  /**
+   * @return the client redirect config, it can be {@code null} in which case the default config is used.
+   */
+  public ClientRedirectConfig getRedirectConfig() {
+    return redirectConfig;
+  }
+
+  /**
+   * Set the client redirect config, set to {@code null} to use the default config.
+   *
+   * @param redirectConfig the redirect config
+   * @return a reference to this, so the API can be used fluently
+   */
+  public HttpClientConfig setRedirectConfig(ClientRedirectConfig redirectConfig) {
+    this.redirectConfig = redirectConfig;
+    return this;
+  }
+
+  /**
+   * @return the client resolver config, it can be {@code null} in which case the default config is used.
+   */
+  public ClientResolverConfig getResolverConfig() {
+    return resolverConfig;
+  }
+
+  /**
+   * Set the client resolver config, set to {code null} to use the default config.
+   *
+   * @param resolverConfig the resolver config
+   * @return a reference to this, so the API can be used fluently
+   */
+  public HttpClientConfig setResolverConfig(ClientResolverConfig resolverConfig) {
+    this.resolverConfig = resolverConfig;
     return this;
   }
 

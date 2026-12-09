@@ -14,30 +14,31 @@ package io.vertx.it.tls;
 import io.netty.handler.ssl.OpenSslSessionContext;
 import io.netty.handler.ssl.SslContext;
 import io.vertx.core.http.*;
-import io.vertx.core.internal.VertxInternal;
+import io.vertx.core.http.impl.tcp.TcpHttpServer;
+import io.vertx.core.internal.http.HttpServerInternal;
+import io.vertx.core.internal.net.NetServerInternal;
 import io.vertx.core.internal.tls.ServerSslContextProvider;
 import io.vertx.core.net.JdkSSLEngineOptions;
 import io.vertx.core.net.OpenSSLEngineOptions;
 import io.vertx.core.net.SSLEngineOptions;
-import io.vertx.core.internal.net.NetServerInternal;
-import io.vertx.test.http.HttpTestBase;
+import io.vertx.test.core.Checkpoint;
+import io.vertx.test.http.HttpTestBase2;
 import io.vertx.test.tls.Cert;
 import org.junit.Test;
 
-import static io.vertx.test.core.AssertExpectations.that;
+import javax.net.ssl.SSLSessionContext;
+
+import static org.junit.Assert.*;
 
 /**
  * @author <a href="mailto:julien@julienviet.com">Julien Viet</a>
  */
-public class SSLEngineTest extends HttpTestBase {
+public class SSLEngineTest extends HttpTestBase2 {
+
+  private static final boolean OPEN_SSL = Boolean.getBoolean("vertx-test-alpn-openssl");
 
   private static boolean hasAlpn() {
     return JdkSSLEngineOptions.isAlpnAvailable();
-  }
-
-  private static boolean OPEN_SSL = Boolean.getBoolean("vertx-test-alpn-openssl");
-
-  public SSLEngineTest() {
   }
 
   @Test
@@ -70,62 +71,132 @@ public class SSLEngineTest extends HttpTestBase {
     doTest(new OpenSSLEngineOptions(), false, HttpVersion.HTTP_1_1, OPEN_SSL ? null : "OpenSSL is not available", "openssl", true);
   }
 
-  private void doTest(SSLEngineOptions engine,
-                      boolean useAlpn, HttpVersion version, String error, String expectedSslContext, boolean expectCause) {
-    server.close();
-    HttpServerOptions options = new HttpServerOptions()
-        .setSslEngineOptions(engine)
-        .setPort(DEFAULT_HTTP_PORT)
-        .setHost(DEFAULT_HTTP_HOST)
-        .setKeyCertOptions(Cert.SERVER_PEM.get())
-        .setSsl(true)
-        .setUseAlpn(useAlpn);
-    server = vertx.createHttpServer(options);
+  private void doTest(SSLEngineOptions sslEngineOptions,
+                      boolean useAlpn,
+                      HttpVersion version,
+                      String error,
+                      String expectedEngine,
+                      boolean expectCause) {
+    TestServer test = new TestServer(new HttpServerOptions()
+      .setSslEngineOptions(sslEngineOptions)
+      .setUseAlpn(useAlpn), expectedEngine);
     server.requestHandler(req -> {
       assertEquals(req.version(), version);
       assertTrue(req.isSSL());
       req.response().end();
     });
     try {
-      startServer();
-      if (error != null) {
-        fail("Was expecting failure: " + error);
-      }
+      test.setUp();
+      assertNull("Was expecting failure: " + error, error);
     } catch (Exception e) {
-      if (error == null) {
-        fail(e);
-      } else {
-        assertEquals(error, e.getMessage());
-        if (expectCause) {
-          assertNotSame(e, e.getCause());
-        }
-        return;
+      assertNotNull(error);
+      assertEquals(error, e.getMessage());
+      if (expectCause) {
+        assertNotSame(e, e.getCause());
       }
-    }
-    NetServerInternal tcpServer = ((VertxInternal) vertx).sharedTcpServers().values().iterator().next();
-    assertEquals(tcpServer.actualPort(), server.actualPort());
-    ServerSslContextProvider provider = tcpServer.sslContextProvider();
-    SslContext ctx = provider.createServerContext(null);
-    switch (expectedSslContext != null ? expectedSslContext : "jdk") {
-      case "jdk":
-        assertTrue(ctx.sessionContext().getClass().getName().equals("sun.security.ssl.SSLSessionContextImpl"));
-        break;
-      case "openssl":
-        assertTrue(ctx.sessionContext() instanceof OpenSslSessionContext);
-        break;
+      return;
     }
     client = vertx.createHttpClient(new HttpClientOptions()
-      .setSslEngineOptions(engine)
+      .setSslEngineOptions(sslEngineOptions)
       .setSsl(true)
       .setUseAlpn(useAlpn)
       .setTrustAll(true)
+      .setVerifyHost(false)
       .setProtocolVersion(version));
-    client.request(HttpMethod.GET, DEFAULT_HTTP_PORT, DEFAULT_HTTP_HOST, "/somepath")
+    client
+      .request(HttpMethod.GET, DEFAULT_HTTP_PORT, DEFAULT_HTTP_HOST, "/somepath")
       .compose(req -> req
         .send()
-        .expecting(that(resp -> assertEquals(200, resp.statusCode())))
+        .expecting(HttpResponseExpectation.SC_OK)
         .compose(HttpClientResponse::end))
-      .onComplete(onSuccess(v -> testComplete()));
-    await();
+      .await();
+  }
+
+  @Test
+  public void testWebSocketDefaultEngine(Checkpoint checkpoint) {
+    doWebSocketTest(checkpoint, null, null, "jdk");
+  }
+
+  @Test
+  public void testWebSocketJdkEngine(Checkpoint checkpoint) {
+    doWebSocketTest(checkpoint, new JdkSSLEngineOptions(), null, "jdk");
+  }
+
+  @Test
+  public void testWebSocketOpenSSLEngine(Checkpoint checkpoint) {
+    doWebSocketTest(checkpoint, new OpenSSLEngineOptions(), OPEN_SSL ? null : "OpenSSL is not available", "openssl");
+  }
+
+  private void doWebSocketTest(Checkpoint checkpoint, SSLEngineOptions sslEngineOptions, String error, String expectedEngine) {
+    TestServer test = new TestServer(new HttpServerOptions()
+      .setSslEngineOptions(sslEngineOptions), expectedEngine);
+    server.webSocketHandler(ws -> {
+      assertTrue(ws.isSsl());
+      ws.textMessageHandler(ws::writeTextMessage);
+    });
+    try {
+      test.setUp();
+      assertNull("Was expecting failure: " + error, error);
+    } catch (Exception e) {
+      assertNotNull(error);
+      assertEquals(error, e.getMessage());
+      checkpoint.succeed();
+      return;
+    }
+    WebSocketClient wsClient = vertx.createWebSocketClient(new WebSocketClientOptions()
+      .setSslEngineOptions(sslEngineOptions)
+      .setSsl(true)
+      .setTrustAll(true)
+      .setVerifyHost(false));
+    WebSocket ws = wsClient.connect(DEFAULT_HTTP_PORT, DEFAULT_HTTP_HOST, "/").await();
+    test.assertSslSessionContextType(ws.sslSession().getSessionContext());
+    ws.textMessageHandler(msg -> {
+      assertEquals("test", msg);
+      checkpoint.succeed();
+    });
+    ws.writeTextMessage("test");
+    checkpoint.awaitSuccess();
+  }
+
+  private class TestServer {
+
+    final String expectedEngine;
+    String resolvedEngine;
+
+    TestServer(HttpServerOptions options, String expectedEngine) {
+      this.expectedEngine = expectedEngine;
+      server = vertx.createHttpServer(options
+        .setPort(DEFAULT_HTTP_PORT)
+        .setHost(DEFAULT_HTTP_HOST)
+        .setKeyCertOptions(Cert.SERVER_PEM.get())
+        .setSsl(true));
+    }
+
+    void setUp() throws Exception {
+      startServer();
+      resolvedEngine = expectedEngine != null ? expectedEngine : "jdk";
+      NetServerInternal tcpServer = ((TcpHttpServer)((HttpServerInternal)server).unwrap()).tcpServer();
+      assertEquals(tcpServer.actualPort(), server.actualPort());
+      ServerSslContextProvider provider = tcpServer.sslContextProvider();
+      SslContext ctx = provider.createServerContext(null);
+      assertSslSessionContextType(ctx.sessionContext());
+    }
+
+    void assertSslSessionContextType(SSLSessionContext sessionContext) {
+      String className = sessionContext.getClass().getName();
+      switch (resolvedEngine) {
+        case "jdk":
+          assertEquals("Expected JDK SSL session context but got: " + className, "sun.security.ssl.SSLSessionContextImpl", className);
+          break;
+        case "openssl":
+          assertTrue(
+            "Expected OpenSSL session context but got: " + className,
+            sessionContext instanceof OpenSslSessionContext
+          );
+          break;
+        default:
+          fail("Unknown SSL context type: " + resolvedEngine);
+      }
+    }
   }
 }

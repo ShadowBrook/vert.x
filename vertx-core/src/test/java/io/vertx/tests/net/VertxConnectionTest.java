@@ -11,39 +11,39 @@
 package io.vertx.tests.net;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufHolder;
+import io.netty.buffer.DefaultByteBufHolder;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.*;
 import io.netty.channel.embedded.EmbeddedChannel;
-import io.vertx.core.Context;
-import io.vertx.core.Future;
-import io.vertx.core.Handler;
-import io.vertx.core.Promise;
+import io.vertx.core.*;
 import io.vertx.core.buffer.Buffer;
+import io.vertx.core.buffer.impl.VertxUnsafeHeapByteBuf;
 import io.vertx.core.internal.ContextInternal;
 import io.vertx.core.internal.VertxInternal;
 import io.vertx.core.internal.buffer.BufferInternal;
 import io.vertx.core.internal.net.NetSocketInternal;
+import io.vertx.core.internal.concurrent.WriteOp;
 import io.vertx.core.net.NetClient;
 import io.vertx.core.net.NetServer;
 import io.vertx.core.net.NetSocket;
-import io.vertx.core.net.impl.ShutdownEvent;
-import io.vertx.core.net.impl.VertxConnection;
-import io.vertx.core.net.impl.VertxHandler;
+import io.vertx.core.net.impl.*;
 import io.vertx.test.core.TestUtils;
 import io.vertx.test.core.VertxTestBase;
+import org.junit.Assert;
 import org.junit.Test;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 
 public class VertxConnectionTest extends VertxTestBase {
@@ -367,46 +367,58 @@ public class VertxConnectionTest extends VertxTestBase {
   }
 
   @Test
-  public void testConsolidateFlushInDrainWhenResume() throws Exception {
-    MessageFactory factory = new MessageFactory();
-    EmbeddedChannel ch = new EmbeddedChannel();
-    ChannelPipeline pipeline = ch.pipeline();
-    pipeline.addLast("handler", VertxHandler.create(chctx -> new TestConnection(chctx)));
-    TestConnection connection = (TestConnection) pipeline.get(VertxHandler.class).getConnection();
-    Message inbound1 = factory.next();
-    Message inbound2 = factory.next();
-    Message outbound1 = factory.next();
-    Message outbound2 = factory.next();
-    Message flush = factory.next();
-    pipeline.addBefore("handler", "myhandler", new ChannelDuplexHandler() {
-      @Override
-      public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
-        if (msg == outbound1) {
-          connection.doResume();
+  public void testReleaseMessageInPendingQueueOnClose() {
+    connectHandler = conn -> {
+      ChannelPipeline pipeline = conn
+        .channelHandlerContext()
+        .pipeline();
+      List<ByteBuf> received = new ArrayList<>();
+      pipeline.addBefore("handler", "test", new ChannelDuplexHandler() {
+        @Override
+        public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
+          if (msg instanceof ByteBuf) {
+            ByteBuf buffer = (ByteBuf) msg;
+            received.add(buffer);
+            ByteBuf another = buffer.copy();
+            received.add(another);
+            super.channelRead(ctx, new DefaultByteBufHolder(buffer));
+            super.channelRead(ctx, another);
+          } else {
+            super.channelRead(ctx, msg);
+          }
         }
-        ctx.write(msg);
-      }
-      @Override
-      public void flush(ChannelHandlerContext ctx) {
-        ctx.write(flush);
-        ctx.flush();
-      }
-    });
-    connection.handler = event -> {
-      if (event == inbound1) {
-        connection.pause();
-        pipeline.fireChannelRead(inbound2);
-        connection.write(outbound1, false);
-        pipeline.fireChannelReadComplete();
-      } else if (event == inbound2) {
-        connection.write(outbound2, false);
-      }
+      });
+      conn.messageHandler(msg -> {
+        fail();
+      });
+      conn.readCompletionHandler(v -> {
+        conn.close();
+      });
+      conn.closeHandler(v1 -> {
+        conn.messageHandler(msg -> {
+          if (msg instanceof ByteBufHolder) {
+            ByteBufHolder holder = (ByteBufHolder)msg;
+            Assert.assertTrue(holder.content() instanceof VertxUnsafeHeapByteBuf);
+          } else if (msg instanceof ByteBuf) {
+            ByteBuf buff = (ByteBuf)msg;
+            Assert.assertTrue(buff instanceof VertxUnsafeHeapByteBuf);
+          } else {
+            Assert.fail();
+          }
+        });
+        conn.endHandler(v2 -> {
+          for (ByteBuf buff : received) {
+            Assert.assertEquals(0, buff.refCnt());
+          }
+          testComplete();
+        });
+        conn.resume();
+      });
+      conn.pause();
     };
-    pipeline.fireChannelRead(inbound1);
-    assertSame(outbound1, ch.readOutbound());
-    assertSame(outbound2, ch.readOutbound());
-    assertSame(flush, ch.readOutbound());
-    assertNull(ch.readOutbound());
+    NetSocket so = client.connect(1234, "localhost").await();
+    so.write("ping").await();
+    await();
   }
 
   @Test
@@ -496,7 +508,7 @@ public class VertxConnectionTest extends VertxTestBase {
     disableThreadChecks();
     connectHandler = conn -> {
       Promise<Void> promise = Promise.promise();
-      ChannelPromise channelPromise = ((VertxConnection) conn).write(Unpooled.copiedBuffer("outbound-1", StandardCharsets.UTF_8), false, promise);
+      ChannelPromise channelPromise = ((VertxConnection) conn).unsafeWrite(Unpooled.copiedBuffer("outbound-1", StandardCharsets.UTF_8), true, promise);
       Future<Void> future = promise.future();
       future.onComplete(onSuccess(v -> {
         new Thread(() -> {
@@ -620,6 +632,150 @@ public class VertxConnectionTest extends VertxTestBase {
     assertEquals(0L, closed.get());
   }
 
+  @Test
+  public void testCloseWhenNotWritable() {
+    AtomicBoolean channelClosed = new AtomicBoolean();
+    AtomicBoolean written = new AtomicBoolean();
+    AtomicBoolean cancelled = new AtomicBoolean();
+    AtomicBoolean opClosed = new AtomicBoolean();
+    EmbeddedChannel channel = channel((ctx, chctx) -> new VertxConnection(ctx, chctx) {
+      @Override
+      protected void handleEvent(Object event) {
+        if ("test".equals(event)) {
+          while (channel.isWritable()) {
+            chctx.write(Unpooled.copiedBuffer(TestUtils.randomAlphaString(1024), StandardCharsets.UTF_8));
+          }
+          writeToChannel(new WriteOp() {
+            @Override
+            public void write() {
+              written.set(true);
+            }
+            @Override
+            public void cancel(Throwable cause) {
+              cancelled.set(true);
+            }
+          });
+          close().onComplete(ar -> opClosed.set(true));
+        } else {
+          super.handleEvent(event);
+        }
+      }
+      @Override
+      protected void handleClosed() {
+        channelClosed.set(true);
+        super.handleClosed();
+      }
+    });
+    AtomicReference<ChannelHandlerContext> flushOp = new AtomicReference<>();
+    channel.pipeline().addFirst(new ChannelOutboundHandlerAdapter() {
+      @Override
+      public void flush(ChannelHandlerContext ctx) throws Exception {
+        flushOp.set(ctx);
+      }
+    });
+    channel.pipeline().fireUserEventTriggered("test");
+    assertFalse(channelClosed.get());
+    assertFalse(opClosed.get());
+    assertTrue(written.get());
+    assertFalse(cancelled.get());
+    assertTrue(channel.isActive());
+    flushOp.get().flush();
+    assertTrue(channelClosed.get());
+    assertTrue(opClosed.get());
+    assertTrue(written.get());
+    assertFalse(cancelled.get());
+    assertFalse(channel.isActive());
+  }
+
+  @Test
+  public void testCloseForciblyWhenNotWritable() {
+    AtomicBoolean channelClosed = new AtomicBoolean();
+    AtomicBoolean written = new AtomicBoolean();
+    AtomicBoolean cancelled = new AtomicBoolean();
+    AtomicBoolean last = new AtomicBoolean();
+    EmbeddedChannel channel = channel((ctx, chctx) -> new VertxConnection(ctx, chctx) {
+      @Override
+      protected void handleEvent(Object event) {
+        if ("test".equals(event)) {
+          while (channel.isWritable()) {
+            chctx.write(Unpooled.copiedBuffer(TestUtils.randomAlphaString(1024), StandardCharsets.UTF_8));
+          }
+          VertxConnection connection = this;
+          writeToChannel(new WriteOp() {
+            @Override
+            public void write() {
+              written.set(true);
+              ChannelPromise cp = connection.channel().newPromise();
+              cp.addListener((ChannelFutureListener) future -> last.set(future.isSuccess()));
+              connection.unsafeWrite("LAST", false, cp);
+            }
+            @Override
+            public void cancel(Throwable cause) {
+              cancelled.set(true);
+            }
+          });
+        } else {
+          super.handleEvent(event);
+        }
+      }
+      @Override
+      protected void handleClosed() {
+        channelClosed.set(true);
+        super.handleClosed();
+      }
+    });
+    channel.pipeline().fireUserEventTriggered("test");
+    channel.pipeline().fireUserEventTriggered(new ShutdownEvent(Duration.ZERO));
+    assertTrue(channelClosed.get());
+    assertTrue(written.get());
+    assertFalse(cancelled.get());
+    assertFalse(channel.isActive());
+    assertTrue(last.get());
+  }
+
+  @Test
+  public void testCloseForciblyWhenDraining() {
+    AtomicBoolean written = new AtomicBoolean();
+    AtomicBoolean cancelled = new AtomicBoolean();
+    AtomicBoolean channelClosed = new AtomicBoolean();
+    AtomicBoolean last = new AtomicBoolean();
+    EmbeddedChannel channel = channel((ctx, chctx) -> new VertxConnection(ctx, chctx) {
+      @Override
+      protected void handleEvent(Object event) {
+        VertxConnection connection = this;
+        if ("test".equals(event)) {
+          writeToChannel(new WriteOp() {
+            @Override
+            public void write() {
+              written.set(true);
+              ChannelPromise cp = connection.channel().newPromise();
+              cp.addListener((ChannelFutureListener) future -> last.set(future.isSuccess()));
+              connection.unsafeWrite("LAST", false, cp);
+              connection.close();
+            }
+            @Override
+            public void cancel(Throwable cause) {
+              cancelled.set(true);
+            }
+          });
+        } else {
+          super.handleEvent(event);
+        }
+      }
+      @Override
+      protected void handleClosed() {
+        channelClosed.set(true);
+        super.handleClosed();
+      }
+    });
+    channel.pipeline().fireUserEventTriggered("test");
+    assertTrue(channelClosed.get());
+    assertTrue(written.get());
+    assertFalse(cancelled.get());
+    assertFalse(channel.isActive());
+    assertTrue(last.get());
+  }
+
   private <C extends VertxConnection> EmbeddedChannel channel(BiFunction<ContextInternal, ChannelHandlerContext, C> connectionFactory) {
     return new EmbeddedChannel(VertxHandler.create(chctx -> {
       ContextInternal ctx = ((VertxInternal)vertx)
@@ -695,87 +851,29 @@ public class VertxConnectionTest extends VertxTestBase {
     TestConnection connection = (TestConnection) pipeline.get(VertxHandler.class).getConnection();
     connection.handler = receivedMessages::add;
     connection.pause();
-    ch.writeInbound((Object[])factory.next(8));
-    assertEquals(Collections.emptyList(), receivedMessages);
     assertFalse(ch.config().isAutoRead());
   }
 
   @Test
-  public void testConsolidatesFlushesWhenResuming() {
-    MessageFactory factory = new MessageFactory();
-    EmbeddedChannel ch = new EmbeddedChannel() {
-    };
-    ChannelPipeline pipeline = ch.pipeline();
-    pipeline.addLast(VertxHandler.create(chctx -> new TestConnection(chctx)));
-    TestConnection connection = (TestConnection) pipeline.get(VertxHandler.class).getConnection();
-    connection.pause();
-    ch.writeInbound((Object[])factory.next(8));
-    assertFalse(ch.config().isAutoRead());
-    connection.resume();
-    assertTrue(ch.hasPendingTasks());
-    connection.handler = msg -> {
-      connection.writeToChannel(msg);
-    };
-    connection.readCompleteHandler = v -> {
-      connection.writeToChannel("read-complete");
-    };
-    ch.runPendingTasks();
-    List<Object> flushed = new ArrayList<>();
-    Object outbound;
-    while ((outbound = ch.readOutbound()) != null) {
-      flushed.add(outbound);
-    }
-    assertEquals(9, flushed.size());
-    assertTrue(ch.config().isAutoRead());
-    assertEquals("read-complete", flushed.get(8));
-  }
-
-  @Test
-  public void testPauseWhenResuming() {
-    MessageFactory factory = new MessageFactory();
-    EmbeddedChannel ch = new EmbeddedChannel() {
-    };
-    ChannelPipeline pipeline = ch.pipeline();
-    pipeline.addLast(VertxHandler.create(chctx -> new TestConnection(chctx)));
-    TestConnection connection = (TestConnection) pipeline.get(VertxHandler.class).getConnection();
-    connection.pause();
-    ch.writeInbound((Object[])factory.next(4));
-    connection.resume();
-    assertTrue(ch.hasPendingTasks());
-    AtomicInteger count = new AtomicInteger();
-    connection.handler = event -> {
-      if (count.incrementAndGet() == 2) {
-        connection.pause();
-      }
-    };
-    ch.runPendingTasks();
-    assertEquals(2, count.get());
-  }
-
-  @Test
-  public void testResumeWhenReadInProgress() {
-    MessageFactory factory = new MessageFactory();
+  public void testFlushPendingWriteOnExceptionClose() {
     EmbeddedChannel ch = new EmbeddedChannel();
     ChannelPipeline pipeline = ch.pipeline();
     pipeline.addLast(VertxHandler.create(chctx -> new TestConnection(chctx)));
     TestConnection connection = (TestConnection) pipeline.get(VertxHandler.class).getConnection();
-    AtomicInteger count = new AtomicInteger();
-    connection.handler = event -> count.incrementAndGet();
-    connection.pause();
-    pipeline.fireChannelRead(factory.next());
-    assertEquals(0, count.get());
-    Object expected = new Object();
-    connection.write(expected, false);
-    connection.resume();
-    assertEquals(0, count.get());
-    assertTrue(ch.hasPendingTasks());
+    connection.exceptionHandler(err -> {});
+    // Queue a write without flushing it: this is the state produced when a response is written
+    // while a read is in progress (e.g. an inbound codec failing mid-decode, which is how a
+    // request-body decompression failure surfaces). The message sits in the channel outbound
+    // buffer as an unflushed entry.
+    Object response = new Object();
+    connection.unsafeWrite(response, false);
+    assertNull(ch.readOutbound());
+    // The failure surfaces as a caught exception that asks the connection to close. The close
+    // must flush the pending write before closing the channel, otherwise Netty's
+    // ChannelOutboundBuffer discards the unflushed entry and the peer never sees the response.
+    pipeline.fireExceptionCaught(new RuntimeException());
     ch.runPendingTasks();
-    assertEquals(0, count.get());
-    Object outbound = ch.readOutbound();
-    assertNull(outbound);
-    pipeline.fireChannelReadComplete();
-    assertEquals(1, count.get());
-    outbound = ch.readOutbound();
-    assertSame(expected, outbound);
+    assertSame(response, ch.readOutbound());
+    assertFalse(ch.isOpen());
   }
 }

@@ -11,7 +11,7 @@
 
 package io.vertx.core.http.impl;
 
-import io.netty.buffer.Unpooled;
+import io.netty.buffer.ByteBuf;
 import io.netty.handler.codec.http.DefaultHttpHeaders;
 import io.vertx.codegen.annotations.Nullable;
 import io.vertx.core.Future;
@@ -21,7 +21,11 @@ import io.vertx.core.Promise;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.*;
 import io.vertx.core.http.impl.headers.HeadersAdaptor;
+import io.vertx.core.impl.buffer.VertxByteBufAllocator;
 import io.vertx.core.internal.buffer.BufferInternal;
+import io.vertx.core.internal.http.ContentDecoder;
+import io.vertx.core.internal.http.HttpClientResponseInternal;
+import io.vertx.core.internal.http.FlowController;
 import io.vertx.core.internal.logging.Logger;
 import io.vertx.core.internal.logging.LoggerFactory;
 import io.vertx.core.net.NetSocket;
@@ -33,7 +37,9 @@ import java.util.List;
 /**
  * @author <a href="http://tfox.org">Tim Fox</a>
  */
-public class HttpClientResponseImpl implements HttpClientResponse  {
+public class HttpClientResponseImpl implements HttpClientResponseInternal, ContentDecoder<Void> {
+
+  private static final Throwable ENDED_SENTINEL = new Throwable();
 
   private static final Logger log = LoggerFactory.getLogger(HttpClientResponseImpl.class);
 
@@ -47,44 +53,17 @@ public class HttpClientResponseImpl implements HttpClientResponse  {
   private HttpEventHandler eventHandler;
   private Handler<HttpFrame> customFrameHandler;
   private Handler<StreamPriority> priorityHandler;
+  private FlowController flowController;
 
   // Cache these for performance
   private final MultiMap headers;
+  private boolean trailersReceived;
   private MultiMap trailers;
   private List<String> cookies;
   private NetSocket netSocket;
 
-  /**
-   * This {@code ended} field is used internally to track whether the response has ended.
-   * The {@link #completion} promise is used to expose the response result, completed as failed
-   * or succeeded. The promise's {@link Future} is exposed to external users via {@link #end()}.
-   *
-   * <p>The {@code ended} / {@link #completion} pair decouples the "response ended" state handling
-   * from the potentially expensive work that might be incurred by handlers registered on the promise's
-   * {@link Future}.
-   *
-   * <p>The pattern for both fields in {@link #handleException(Throwable)} and {@link #handleTrailers(MultiMap)}
-   * is:
-   * <ol>
-   *   <li>Acquire lock ({@code synchronized (conn)}).
-   *   <li>Check {@code ended}, if {@code ended != null} return immediately.
-   *   <li>Set {@code ended}.
-   *   <li>Release lock.
-   *   <li>Complete the {@link #completion} promise.
-   * </ol>
-   *
-   * <p>Possible states of {@code ended}:
-   * <ul>
-   *   <li>{@code null} - the response has not ended yet</li>
-   *   <li>{@link #ENDED_SENTINEL ENDED_SENTINEL} - the response has ended successfully</li>
-   *   <li>any other {@link Throwable} - the response has ended with an exception</li>
-   * </ul>
-   *
-   * <p>All accesses to this field must be guarded by {@code conn}.
-   */
   private Throwable ended;
-  private static final Throwable ENDED_SENTINEL = new Throwable();
-  private final Promise<Void> completion;
+  private final Promise<Void> endFuture;
 
   HttpClientResponseImpl(HttpClientRequestBase request, HttpVersion version, HttpClientStream stream, int statusCode, String statusMessage, MultiMap headers) {
     this.version = version;
@@ -93,11 +72,10 @@ public class HttpClientResponseImpl implements HttpClientResponse  {
     this.request = request;
     this.stream = stream;
     this.conn = stream.connection();
-    this.completion = request.context.promise();
+    this.endFuture = request.context.promise();
     this.headers = headers;
   }
 
-  // Must be guarded by a `synchronized (conn)` block.
   private HttpEventHandler eventHandler(boolean create) {
     if (eventHandler == null && create) {
       eventHandler = new HttpEventHandler(request.context);
@@ -121,15 +99,15 @@ public class HttpClientResponseImpl implements HttpClientResponse  {
         }
         @Override
         public Future<Void> write(Buffer data) {
-          return stream.writeChunk(data, false);
+          return stream.write(data);
         }
         @Override
         public Future<Void> end(Buffer data) {
-          return stream.writeChunk(data, true);
+          return stream.end(data);
         }
         @Override
         public Future<Void> end() {
-          return stream.writeChunk(BufferInternal.buffer(Unpooled.EMPTY_BUFFER), true);
+          return stream.end();
         }
         @Override
         public WriteStream<Buffer> setWriteQueueMaxSize(int maxSize) {
@@ -264,7 +242,7 @@ public class HttpClientResponseImpl implements HttpClientResponse  {
 
   @Override
   public HttpClientResponse pause() {
-    stream.pause();
+    flowController.pause();
     return this;
   }
 
@@ -275,7 +253,7 @@ public class HttpClientResponseImpl implements HttpClientResponse  {
 
   @Override
   public HttpClientResponse fetch(long amount) {
-    stream.fetch(amount);
+    flowController.fetch(amount);
     return this;
   }
 
@@ -298,59 +276,45 @@ public class HttpClientResponseImpl implements HttpClientResponse  {
     }
   }
 
-  void handleChunk(Buffer data) {
-    HttpEventHandler handler;
+  void handleTrailers(MultiMap map) {
     synchronized (conn) {
-      handler = eventHandler;
-    }
-    if (handler != null) {
-      handler.handleChunk(data);
+      MultiMap t = trailers;
+      if (t != null) {
+        t.setAll(map);
+      } else {
+        trailers = map;
+      }
+      trailersReceived = true;
     }
   }
 
-  void handleTrailers(MultiMap trailers) {
+  public Void handleEnd() {
     HttpEventHandler handler;
-    Throwable wasEnded;
-    // This synchronized block is used to guarantee that a handler's `handleEnd()` is
-    // called only once and that setting/updating `trailers` does not race with
-    // `trailers()`, where the `trailers` field can escape.
     synchronized (conn) {
-      wasEnded = this.ended;
-      if (wasEnded != null) {
-        return;
-      }
-      if (this.trailers == null) {
-        this.trailers = trailers;
-      } else if (this.trailers != trailers) {
-        this.trailers.setAll(trailers);
-      }
-      this.ended = ENDED_SENTINEL;
+      ended = ENDED_SENTINEL;
       handler = eventHandler;
     }
-    completion.tryComplete();
+    endFuture.tryComplete();
     if (handler != null) {
       handler.handleEnd();
     }
+    return null;
   }
 
-  void handleException(Throwable e) {
+  void handleException(Throwable err) {
     HttpEventHandler handler;
-    Throwable wasEnded;
     synchronized (conn) {
-      // Only report the first exception, and generally only report when the
-      // response has not yet ended.
-      wasEnded = this.ended;
-      if (wasEnded != null) {
+      if (trailersReceived) {
         return;
       }
-      this.ended = e;
+      ended = err;
       handler = eventHandler;
     }
-    completion.tryFail(e);
+    endFuture.tryFail(err);
     if (handler != null) {
-      handler.handleException(e);
+      handler.handleException(err);
     } else {
-      log.error(e.getMessage(), e);
+      log.error(err.getMessage(), err);
     }
   }
 
@@ -374,7 +338,7 @@ public class HttpClientResponseImpl implements HttpClientResponse  {
 
   @Override
   public Future<Void> end() {
-    return completion.future();
+    return endFuture.future();
   }
 
   @Override
@@ -396,5 +360,33 @@ public class HttpClientResponseImpl implements HttpClientResponse  {
     if (handler != null) {
       handler.handle(streamPriority);
     }
+  }
+
+  @Override
+  public void init(FlowController flowController) {
+    this.flowController = flowController;
+  }
+
+  @Override
+  public void handle(ByteBuf chunk) {
+    HttpEventHandler handler;
+    synchronized (conn) {
+      handler = eventHandler;
+    }
+    if (handler != null) {
+      ByteBuf buffer = VertxByteBufAllocator.DEFAULT.heapBuffer(chunk.readableBytes());
+      buffer.writeBytes(chunk, chunk.readerIndex(), chunk.readableBytes());
+      Buffer buff = BufferInternal.buffer(buffer);
+      handler.handleChunk(buff);
+    }
+  }
+
+  @Override
+  public void handleClose(Throwable cause) {
+  }
+
+  @Override
+  public <T> Future<T> contentDecoder(ContentDecoder<T> decoder) {
+    return stream.contentDecoder(decoder);
   }
 }

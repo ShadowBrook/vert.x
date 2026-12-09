@@ -11,6 +11,8 @@
 
 package io.vertx.core.http.impl.http1;
 
+import io.vertx.core.internal.streams.FailedWrite;
+import io.vertx.core.internal.http.ContentEncoder;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFuture;
@@ -25,6 +27,8 @@ import io.vertx.core.MultiMap;
 import io.vertx.core.Promise;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.*;
+import io.vertx.core.internal.http.HttpServerResponseInternal;
+import io.vertx.core.internal.streams.WriteResult;
 import io.vertx.core.http.Cookie;
 import io.vertx.core.http.HttpHeaders;
 import io.vertx.core.http.HttpMethod;
@@ -52,37 +56,40 @@ import static io.vertx.core.http.HttpHeaders.*;
 /**
  * @author <a href="http://tfox.org">Tim Fox</a>
  */
-public class Http1ServerResponse implements HttpServerResponse, HttpResponse {
+public class Http1ServerResponse implements HttpServerResponseInternal, ContentEncoder, HttpResponse {
 
   private static final Buffer EMPTY_BUFFER = BufferInternal.buffer(Unpooled.EMPTY_BUFFER);
   private static final String RESPONSE_WRITTEN = "Response has already been written";
 
+  // Immutable
   private final VertxInternal vertx;
   private final HttpRequest request;
   private final Http1ServerConnection conn;
   private final ContextInternal context;
-  private HttpResponseStatus status;
   private final HttpVersion version;
   private final boolean keepAlive;
   private final boolean head;
   private final Object requestMetric;
+  private final Http1xHeaders headers;
 
-  private boolean headWritten;
-  private boolean written;
+  // Context thread
+  private HttpResponseStatus status;
+  private String statusMessage;
+  private CookieJar cookies;
+  private boolean headersSent;
+  private MultiMap trailers;
+  private io.netty.handler.codec.http.HttpHeaders trailingHeaders = EmptyHttpHeaders.INSTANCE;
+  private long bytesWritten;
+  boolean trailersSent;
+  boolean requestEnded;
+  private boolean closed;
+  private Future<NetSocket> netSocket;
+  private Handler<Void> headersEndHandler;
+  private Handler<Void> bodyEndHandler;
+  private Handler<Void> endHandler;
   private Handler<Void> drainHandler;
   private Handler<Throwable> exceptionHandler;
   private Handler<Void> closeHandler;
-  private Handler<Void> endHandler;
-  private Handler<Void> headersEndHandler;
-  private Handler<Void> bodyEndHandler;
-  private boolean closed;
-  private final Http1xHeaders headers;
-  private CookieJar cookies;
-  private MultiMap trailers;
-  private io.netty.handler.codec.http.HttpHeaders trailingHeaders = EmptyHttpHeaders.INSTANCE;
-  private String statusMessage;
-  private long bytesWritten;
-  private Future<NetSocket> netSocket;
 
   Http1ServerResponse(VertxInternal vertx,
                       ContextInternal context,
@@ -100,12 +107,6 @@ public class Http1ServerResponse implements HttpServerResponse, HttpResponse {
     this.requestMetric = requestMetric;
     this.keepAlive = keepAlive;
     this.head = request.method() == io.netty.handler.codec.http.HttpMethod.HEAD;
-  }
-
-  private void checkThread() {
-    if (conn.strictThreadMode && !context.executor().inThread()) {
-      throw new IllegalStateException("Only the context thread can write a message");
-    }
   }
 
   @Override
@@ -135,10 +136,8 @@ public class Http1ServerResponse implements HttpServerResponse, HttpResponse {
 
   @Override
   public HttpServerResponse setStatusCode(int statusCode) {
-    synchronized (conn) {
-      checkHeadWritten();
-      status = statusMessage != null ? new HttpResponseStatus(statusCode, statusMessage) : HttpResponseStatus.valueOf(statusCode);
-    }
+    checkHeadWritten();
+    status = statusMessage != null ? new HttpResponseStatus(statusCode, statusMessage) : HttpResponseStatus.valueOf(statusCode);
     return this;
   }
 
@@ -149,218 +148,167 @@ public class Http1ServerResponse implements HttpServerResponse, HttpResponse {
 
   @Override
   public HttpServerResponse setStatusMessage(String statusMessage) {
-    synchronized (conn) {
-      checkHeadWritten();
-      this.statusMessage = statusMessage;
-      this.status = new HttpResponseStatus(status.code(), statusMessage);
-      return this;
-    }
+    checkHeadWritten();
+    this.statusMessage = statusMessage;
+    this.status = new HttpResponseStatus(status.code(), statusMessage);
+    return this;
   }
 
   @Override
   public Http1ServerResponse setChunked(boolean chunked) {
-    synchronized (conn) {
-      checkHeadWritten();
-      // HTTP 1.0 does not support chunking so we ignore this if HTTP 1.0
-      if (version != HttpVersion.HTTP_1_0) {
-        headers.set(HttpHeaders.TRANSFER_ENCODING, chunked ? "chunked" : null);
-      }
-      return this;
+    checkHeadWritten();
+    // HTTP 1.0 does not support chunking so we ignore this if HTTP 1.0
+    if (version != HttpVersion.HTTP_1_0) {
+      headers.set(HttpHeaders.TRANSFER_ENCODING, chunked ? "chunked" : null);
     }
+    return this;
   }
 
   @Override
   public boolean isChunked() {
-    synchronized (conn) {
-      return headers.contains(HttpHeaders.TRANSFER_ENCODING, HttpHeaders.CHUNKED, true);
-    }
+    return headers.contains(HttpHeaders.TRANSFER_ENCODING, HttpHeaders.CHUNKED, true);
   }
 
   @Override
   public Http1ServerResponse putHeader(String key, String value) {
-    synchronized (conn) {
-      checkHeadWritten();
-      headers.set(key, value);
-      return this;
-    }
+    checkHeadWritten();
+    headers.set(key, value);
+    return this;
   }
 
   @Override
   public Http1ServerResponse putHeader(String key, Iterable<String> values) {
-    synchronized (conn) {
-      checkHeadWritten();
-      headers.set(key, values);
-      return this;
-    }
+    checkHeadWritten();
+    headers.set(key, values);
+    return this;
   }
 
   @Override
   public Http1ServerResponse putTrailer(String key, String value) {
-    synchronized (conn) {
-      checkValid();
-      trailers().set(key, value);
-      return this;
-    }
+    checkValid();
+    trailers().set(key, value);
+    return this;
   }
 
   @Override
   public Http1ServerResponse putTrailer(String key, Iterable<String> values) {
-    synchronized (conn) {
-      checkValid();
-      trailers().set(key, values);
-      return this;
-    }
+    checkValid();
+    trailers().set(key, values);
+    return this;
   }
 
   @Override
   public HttpServerResponse putHeader(CharSequence name, CharSequence value) {
-    synchronized (conn) {
-      checkHeadWritten();
-      headers.set(name, value);
-      return this;
-    }
+    checkHeadWritten();
+    headers.set(name, value);
+    return this;
   }
 
   @Override
   public HttpServerResponse putHeader(CharSequence name, Iterable<CharSequence> values) {
-    synchronized (conn) {
-      checkHeadWritten();
-      headers.set(name, values);
-      return this;
-    }
+    checkHeadWritten();
+    headers.set(name, values);
+    return this;
   }
 
   @Override
   public HttpServerResponse putTrailer(CharSequence name, CharSequence value) {
-    synchronized (conn) {
-      checkValid();
-      trailers().set(name, value);
-      return this;
-    }
+    checkValid();
+    trailers().set(name, value);
+    return this;
   }
 
   @Override
   public HttpServerResponse putTrailer(CharSequence name, Iterable<CharSequence> value) {
-    synchronized (conn) {
-      checkValid();
-      trailers().set(name, value);
-      return this;
-    }
+    checkValid();
+    trailers().set(name, value);
+    return this;
   }
 
   @Override
-  public HttpServerResponse setWriteQueueMaxSize(int size) {
-    synchronized (conn) {
-      checkValid();
-      conn.doSetWriteQueueMaxSize(size);
-      return this;
-    }
+  public HttpServerResponseInternal setWriteQueueMaxSize(int size) {
+    checkValid();
+    conn.doSetWriteQueueMaxSize(size);
+    return this;
   }
 
   @Override
   public boolean writeQueueFull() {
-    synchronized (conn) {
+    checkValid();
+    return conn.writeQueueFull();
+  }
+
+  @Override
+  public HttpServerResponseInternal drainHandler(Handler<Void> handler) {
+    if (handler != null) {
       checkValid();
-      return conn.writeQueueFull();
     }
+    drainHandler = handler;
+    return this;
   }
 
   @Override
-  public HttpServerResponse drainHandler(Handler<Void> handler) {
-    synchronized (conn) {
-      if (handler != null) {
-        checkValid();
-      }
-      drainHandler = handler;
-      return this;
+  public HttpServerResponseInternal exceptionHandler(Handler<Throwable> handler) {
+    if (handler != null) {
+      checkValid();
     }
-  }
-
-  @Override
-  public HttpServerResponse exceptionHandler(Handler<Throwable> handler) {
-    synchronized (conn) {
-      if (handler != null) {
-        checkValid();
-      }
-      exceptionHandler = handler;
-      return this;
-    }
+    exceptionHandler = handler;
+    return this;
   }
 
   @Override
   public HttpServerResponse closeHandler(Handler<Void> handler) {
-    synchronized (conn) {
-      if (handler != null) {
-        checkValid();
-      }
-      closeHandler = handler;
-      return this;
+    if (handler != null) {
+      checkValid();
     }
+    closeHandler = handler;
+    return this;
   }
 
   @Override
   public HttpServerResponse endHandler(@Nullable Handler<Void> handler) {
-    synchronized (conn) {
-      if (handler != null) {
-        checkValid();
-      }
-      endHandler = handler;
-      return this;
+    if (handler != null) {
+      checkValid();
     }
+    endHandler = handler;
+    return this;
   }
 
   @Override
-  public Future<Void> writeHead() {
-    checkThread();
-    PromiseInternal<Void> promise = context.promise();
-    synchronized (conn) {
-      if (headWritten) {
-        throw new IllegalStateException();
-      }
-      if (!headers.contains(HttpHeaders.TRANSFER_ENCODING) && !headers.contains(HttpHeaders.CONTENT_LENGTH)) {
-        headers.set(HttpHeaders.TRANSFER_ENCODING, HttpHeaders.CHUNKED);
-      }
-      VertxHttpObject msg;
-      prepareHeaders(-1);
-      msg = new VertxHttpResponse(head, version, status, headers);
-      conn.write(msg, promise);
+  public WriteResult writeHead() {
+    checkHeadWritten();
+    if (!headers.contains(HttpHeaders.TRANSFER_ENCODING) && !headers.contains(HttpHeaders.CONTENT_LENGTH)) {
+      headers.set(HttpHeaders.TRANSFER_ENCODING, HttpHeaders.CHUNKED);
     }
-    return promise.future();
+    prepareHeaders(-1);
+    headersSent = true;
+    VertxHttpObject msg = new VertxHttpResponse(head, version, status, headers);
+    return conn.write(msg);
   }
 
   @Override
-  public Future<Void> write(Buffer chunk) {
-    PromiseInternal<Void> promise = context.promise();
-    write(((BufferInternal)chunk).getByteBuf(), promise);
-    return promise.future();
+  public WriteResult write(Buffer chunk) {
+    checkValid();
+    return write(((BufferInternal)chunk).getByteBuf());
   }
 
   @Override
   public Future<Void> write(String chunk, String enc) {
-    PromiseInternal<Void> promise = context.promise();
-    write(BufferInternal.buffer(chunk, enc).getByteBuf(), promise);
-    return promise.future();
+    return write(BufferInternal.buffer(chunk, enc));
   }
 
   @Override
   public Future<Void> write(String chunk) {
-    PromiseInternal<Void> promise = context.promise();
-    write(BufferInternal.buffer(chunk).getByteBuf(), promise);
-    return promise.future();
+    return write(BufferInternal.buffer(chunk));
   }
 
   @Override
   public Future<Void> writeContinue() {
-    checkThread();
-    Promise<Void> promise = context.promise();
-    conn.write100Continue(promise);
-    return promise.future();
+    return conn.write100Continue();
   }
 
   @Override
   public Future<Void> writeEarlyHints(MultiMap headers) {
-    checkThread();
-    PromiseInternal<Void> promise = context.promise();
     Http1xHeaders headersMultiMap;
     if (headers instanceof Http1xHeaders) {
       headersMultiMap = (Http1xHeaders) headers;
@@ -368,11 +316,8 @@ public class Http1ServerResponse implements HttpServerResponse, HttpResponse {
       headersMultiMap = Http1xHeaders.httpHeaders();
       headersMultiMap.addAll(headers);
     }
-    synchronized (conn) {
-      checkHeadWritten();
-    }
-    conn.write103EarlyHints(headersMultiMap, promise);
-    return promise.future();
+    checkHeadWritten();
+    return conn.write103EarlyHints(headersMultiMap);
   }
 
   @Override
@@ -386,57 +331,69 @@ public class Http1ServerResponse implements HttpServerResponse, HttpResponse {
   }
 
   @Override
-  public Future<Void> end(Buffer chunk) {
-    PromiseInternal<Void> promise = context.promise();
-    end(chunk, promise);
-    return promise.future();
+  public WriteResult end(Buffer chunk) {
+    checkValid();
+    return end(((BufferInternal)chunk).getByteBuf());
   }
 
-  private void end(Buffer chunk, PromiseInternal<Void> listener) {
-    checkThread();
-    synchronized (conn) {
-      if (written) {
-        throw new IllegalStateException(RESPONSE_WRITTEN);
-      }
-      written = true;
-      ByteBuf data = ((BufferInternal)chunk).getByteBuf();
-      bytesWritten += data.readableBytes();
-      VertxHttpObject msg;
-      if (!headWritten) {
-        // if the head was not written yet we can write out everything in one go
-        // which is cheaper.
-        prepareHeaders(bytesWritten);
-        msg = new VertxFullHttpResponse(head, version, status, data, headers, trailingHeaders);
-      } else {
-        msg = new VertxLastHttpContent(data, trailingHeaders);
-      }
-      conn.write(msg, listener);
-      if (bodyEndHandler != null) {
-        bodyEndHandler.handle(null);
-      }
-      if (!closed && endHandler != null) {
-        endHandler.handle(null);
-      }
-      if (!keepAlive) {
-        closed = true; // ?????
-      }
+  @Override
+  public ContentEncoder contentEncoder() {
+    return this;
+  }
+
+  @Override
+  public WriteResult end(ByteBuf data) {
+    if (trailersSent) {
+      data.release();
+      return new FailedWrite(context, RESPONSE_WRITTEN);
     }
+    trailersSent = true;
+    bytesWritten += data.readableBytes();
+    VertxHttpObject msg;
+    if (!headersSent) {
+      // if the head was not written yet we can write out everything in one go
+      // which is cheaper.
+      prepareHeaders(bytesWritten);
+      headersSent = true;
+      msg = new VertxFullHttpResponse(head, version, status, data, headers, trailingHeaders);
+    } else {
+      msg = new VertxLastHttpContent(data, trailingHeaders);
+    }
+    WriteResult result = conn.write(msg);
+    Handler<Void> handler = bodyEndHandler;
+    if (handler != null) {
+      context.dispatch(handler);
+    }
+    handler = closed ? null : endHandler;
+    if (handler != null) {
+      context.dispatch(handler);
+    }
+    if (requestEnded) {
+      tryClose();
+    }
+    return result;
   }
 
-  public void completeHandshake() {
+  public void handleHandshakeCompleted() {
+    context.execute(this, Http1ServerResponse::onHandshakeCompleted);
+  }
+
+  private void onHandshakeCompleted() {
     if (conn.httpMetrics != null) {
       conn.httpMetrics.responseBegin(requestMetric, this);
     }
     setStatusCode(101);
-    synchronized (conn) {
-      headWritten = true;
-      written = true;
-    }
+    boolean close = requestEnded;
+    headersSent = true;
+    trailersSent = true;
     conn.responseComplete();
+    if (close) {
+      tryClose();
+    }
   }
 
   @Override
-  public Future<Void> end() {
+  public WriteResult end() {
     return end(EMPTY_BUFFER);
   }
 
@@ -504,61 +461,37 @@ public class Http1ServerResponse implements HttpServerResponse, HttpResponse {
       if (actualLength < 0) {
         return ctx.failedFuture("offset : " + offset + " is larger than the requested file length : " + size);
       }
-      synchronized (conn) {
-        checkValid();
-        if (headWritten) {
-          throw new IllegalStateException("Head already written");
+      checkValid();
+      checkHeadWritten();
+      // fail early before status code/headers are written to the response
+      prepareHeaders(actualLength);
+      headersSent = true;
+      bytesWritten = actualLength;
+      trailersSent = true;
+      conn.write(new VertxAssembledHttpResponse(head, version, status, headers));
+      FileChannel toSend = fileChannel == null ? file.getChannel() : fileChannel;
+      ChannelFuture channelFuture = conn.sendFile(toSend, actualOffset, actualLength);
+      PromiseInternal<Void> promise = context.promise();
+      ret = promise.future();
+      channelFuture.addListener(future -> {
+        if (future.isSuccess()) {
+          context.execute(promise, this::onSendFileCompleted);
+        } else {
+          promise.fail(future.cause());
         }
 
-        // fail early before status code/headers are written to the response
-        prepareHeaders(actualLength);
-        bytesWritten = actualLength;
-        written = true;
-        conn.write(new VertxAssembledHttpResponse(head, version, status, headers), null);
-        FileChannel toSend = fileChannel == null ? file.getChannel() : fileChannel;
-        ChannelFuture channelFuture = conn.sendFile(toSend, actualOffset, actualLength);
-        PromiseInternal<Void> promise = context.promise();
-        ret = promise.future();
-        channelFuture.addListener(future -> {
-          if (future.isSuccess()) {
-
-            // signal body end handler
-            Handler<Void> handler;
-            synchronized (conn) {
-              handler = bodyEndHandler;
+        //
+        if (close) {
+          try {
+            if (file != null) {
+              file.close();
+            } else {
+              fileChannel.close();
             }
-            if (handler != null) {
-              ctx.emit(handler);
-            }
-
-            // signal end handler
-            Handler<Void> end;
-            synchronized (conn) {
-              end = !closed ? endHandler : null;
-            }
-            if (null != end) {
-              ctx.emit(end);
-            }
-
-            // write an empty last content to let the http encoder know the response is complete
-            conn.write(new VertxLastHttpContent(Unpooled.buffer(0), DefaultHttpHeadersFactory.trailersFactory().newHeaders()), promise);
-          } else {
-            promise.fail(future.cause());
+          } catch (IOException ignore) {
           }
-
-          //
-          if (close) {
-            try {
-              if (file != null) {
-                file.close();
-              } else {
-                fileChannel.close();
-              }
-            } catch (IOException ignore) {
-            }
-          }
-        });
-      }
+        }
+      });
       return ret;
     } finally {
       if (ret == null && close) {
@@ -574,109 +507,100 @@ public class Http1ServerResponse implements HttpServerResponse, HttpResponse {
     }
   }
 
+  private void onSendFileCompleted(PromiseInternal<Void> promise) {
+    Handler<Void> bodyEndHandler;
+    Handler<Void> endHandler;
+    bodyEndHandler = this.bodyEndHandler;
+    endHandler = this.endHandler;
+    if (bodyEndHandler != null) {
+      context.dispatch(bodyEndHandler);
+    }
+    if (endHandler != null) {
+      context.dispatch(endHandler);
+    }
+    // write an empty last content to let the http encoder know the response is complete
+    conn.write(new VertxLastHttpContent(Unpooled.buffer(0), DefaultHttpHeadersFactory.trailersFactory().newHeaders())).onComplete(promise);
+    boolean close = requestEnded;
+    if (close) {
+      tryClose();
+    }
+  }
+
   @Override
   public boolean ended() {
-    synchronized (conn) {
-      return written;
-    }
+    return trailersSent;
   }
 
   @Override
   public boolean closed() {
-    synchronized (conn) {
-      return closed;
-    }
+    return closed;
   }
 
   @Override
   public boolean headWritten() {
-    synchronized (conn) {
-      return headWritten;
-    }
+    return headersSent;
   }
 
   @Override
   public long bytesWritten() {
-    synchronized (conn) {
-      return bytesWritten;
-    }
+    return bytesWritten;
   }
 
   @Override
   public HttpServerResponse headersEndHandler(Handler<Void> handler) {
-    synchronized (conn) {
-      this.headersEndHandler = handler;
-      return this;
-    }
+    headersEndHandler = handler;
+    return this;
   }
 
   @Override
   public HttpServerResponse bodyEndHandler(Handler<Void> handler) {
-    synchronized (conn) {
-      this.bodyEndHandler = handler;
-      return this;
-    }
+    bodyEndHandler = handler;
+    return this;
   }
 
   void handleWriteQueueDrained(Void v) {
-    Handler<Void> handler;
-    synchronized (conn) {
-      handler = drainHandler;
-    }
+    Handler<Void> handler = drainHandler;
     if (handler != null) {
       context.dispatch(null, handler);
     }
   }
 
-  void handleException(Throwable t) {
-    if (t instanceof HttpClosedException) {
-      handleClosed();
-    } else {
-      Handler<Throwable> handler;
-      synchronized (conn) {
-        handler = exceptionHandler;
-        if (handler == null) {
-          return;
-        }
-      }
+  void onException(Throwable t) {
+    Handler<Throwable> handler = exceptionHandler;
+    if (handler != null) {
       context.dispatch(t, handler);
     }
   }
 
-  private void handleClosed() {
-    Handler<Void> closedHandler;
-    Handler<Throwable> exceptionHandler;
-    synchronized (conn) {
-      if (closed) {
-        return;
-      }
-      closed = true;
-      exceptionHandler = written ? null : this.exceptionHandler;
-      closedHandler = this.closeHandler;
+  void tryClose() {
+    Handler<Void> handler;
+    if (closed) {
+      return;
     }
-    if (exceptionHandler != null) {
-      context.dispatch(HttpUtils.CONNECTION_CLOSED_EXCEPTION, exceptionHandler);
-    }
-    if (closedHandler != null) {
-      context.dispatch(null, closedHandler);
+    closed = true;
+    handler = closeHandler;
+    if (handler != null) {
+      context.dispatch(null, handler);
     }
   }
 
   private void checkValid() {
-    if (written) {
+    if (trailersSent) {
       throw new IllegalStateException(RESPONSE_WRITTEN);
     }
   }
 
   private void checkHeadWritten() {
-    if (headWritten) {
+    if (headersSent) {
       throw new IllegalStateException("Response head already sent");
     }
   }
 
   private void prepareHeaders(long contentLength) {
     if (version == HttpVersion.HTTP_1_0 && keepAlive) {
-      headers.set(HttpHeaders.CONNECTION, HttpHeaders.KEEP_ALIVE);
+      if (contentLength >= 0 || head || status == HttpResponseStatus.NOT_MODIFIED || headers.contains(HttpHeaders.CONTENT_LENGTH)) {
+        headers.set(HttpHeaders.CONNECTION, HttpHeaders.KEEP_ALIVE);
+      }
     } else if (version == HttpVersion.HTTP_1_1 && !keepAlive) {
       headers.set(HttpHeaders.CONNECTION, HttpHeaders.CLOSE);
     }
@@ -691,8 +615,9 @@ public class Http1ServerResponse implements HttpServerResponse, HttpResponse {
         headers.set(HttpHeaders.CONTENT_LENGTH, HttpUtils.positiveLongToString(contentLength));
       }
     }
-    if (headersEndHandler != null) {
-      headersEndHandler.handle(null);
+    Handler<Void> handler = headersEndHandler;
+    if (handler != null) {
+      context.dispatch(handler);
     }
     if (cookies != null) {
       setCookies();
@@ -701,7 +626,6 @@ public class Http1ServerResponse implements HttpServerResponse, HttpResponse {
       // TODO : DONE SOMEWHERE ELSE FROM EVENT LOOP
       reportResponseBegin();
     }
-    headWritten = true;
   }
 
   private void setCookies() {
@@ -718,53 +642,56 @@ public class Http1ServerResponse implements HttpServerResponse, HttpResponse {
     }
   }
 
-  private Http1ServerResponse write(ByteBuf chunk, PromiseInternal<Void> promise) {
-    checkThread();
-    synchronized (conn) {
-      if (written) {
-        throw new IllegalStateException("Response has already been written");
-      } else if (!headWritten && !headers.contains(HttpHeaders.TRANSFER_ENCODING) && !headers.contains(HttpHeaders.CONTENT_LENGTH)) {
-        if (version != HttpVersion.HTTP_1_0) {
-          headers.set(HttpHeaders.TRANSFER_ENCODING, HttpHeaders.CHUNKED);
-        }
-      }
-      bytesWritten += chunk.readableBytes();
-      VertxHttpObject msg;
-      if (!headWritten) {
-        prepareHeaders(-1);
-        msg = new VertxAssembledHttpResponse(head, version, status, headers, chunk);
-      } else {
-        msg = new VertxHttpContent(chunk);
-      }
-      conn.write(msg, promise);
-      return this;
+  @Override
+  public WriteResult write(ByteBuf chunk) {
+    if (trailersSent) {
+      chunk.release();
+      return new FailedWrite(context, RESPONSE_WRITTEN);
     }
+    if (!headersSent && !headers.contains(HttpHeaders.TRANSFER_ENCODING) && !headers.contains(HttpHeaders.CONTENT_LENGTH)) {
+      if (version != HttpVersion.HTTP_1_0) {
+        headers.set(HttpHeaders.TRANSFER_ENCODING, HttpHeaders.CHUNKED);
+      }
+    }
+    bytesWritten += chunk.readableBytes();
+    VertxHttpObject msg;
+    if (!headersSent) {
+      prepareHeaders(-1);
+      msg = new VertxAssembledHttpResponse(head, version, status, headers, chunk);
+      headersSent = true;
+    } else {
+      msg = new VertxHttpContent(chunk);
+    }
+    return conn.write(msg);
   }
 
   Future<NetSocket> netSocket(HttpMethod requestMethod, MultiMap requestHeaders) {
-    checkThread();
-    synchronized (conn) {
-      if (netSocket == null) {
-        if (headWritten) {
-          return context.failedFuture("Response already sent");
-        }
-        if (!HttpUtils.isConnectOrUpgrade(requestMethod, requestHeaders)) {
-          return context.failedFuture("HTTP method must be CONNECT or an HTTP upgrade to upgrade the connection to a TCP socket");
-        }
-        ChannelPipeline pipeline = conn.channel().pipeline();
-        WebSocketServerExtensionHandler wsHandler = pipeline.get(WebSocketServerExtensionHandler.class);
-        if (wsHandler != null) {
-          pipeline.remove(wsHandler);
-        }
-        status = requestMethod == HttpMethod.CONNECT ? HttpResponseStatus.OK : HttpResponseStatus.SWITCHING_PROTOCOLS;
-        prepareHeaders(-1);
-        PromiseInternal<Void> upgradePromise = context.promise();
-        conn.write(new VertxAssembledHttpResponse(head, version, status, headers), upgradePromise);
-        written = true;
-        Promise<NetSocket> promise = context.promise();
-        netSocket = promise.future();
-        conn.netSocket(promise);
-      }
+    if (netSocket != null) {
+      return netSocket;
+    }
+    if (headersSent) {
+      return context.failedFuture("Response already sent");
+    }
+    if (!HttpUtils.isConnectOrUpgrade(requestMethod, requestHeaders)) {
+      return context.failedFuture("HTTP method must be CONNECT or an HTTP upgrade to upgrade the connection to a TCP socket");
+    }
+    ChannelPipeline pipeline = conn.channel().pipeline();
+    WebSocketServerExtensionHandler wsHandler = pipeline.get(WebSocketServerExtensionHandler.class);
+    if (wsHandler != null) {
+      pipeline.remove(wsHandler);
+    }
+    HttpResponseStatus st = requestMethod == HttpMethod.CONNECT ? HttpResponseStatus.OK : HttpResponseStatus.SWITCHING_PROTOCOLS;
+    prepareHeaders(-1);
+    Promise<NetSocket> socketPromise = context.promise();
+    boolean close = requestEnded;
+    status = st;
+    headersSent = true;
+    trailersSent = true;
+    netSocket = socketPromise.future();
+    conn.write(new VertxAssembledHttpResponse(head, version, st, headers));
+    conn.netSocket(socketPromise);
+    if (close) {
+      tryClose();
     }
     return netSocket;
   }
@@ -776,10 +703,8 @@ public class Http1ServerResponse implements HttpServerResponse, HttpResponse {
 
   @Override
   public Future<Void> reset(long code) {
-    synchronized (conn) {
-      if (written) {
-        return context.failedFuture("Response written");
-      }
+    if (trailersSent) {
+      return context.failedFuture("Response written");
     }
     conn.close();
     return context.succeededFuture();
@@ -801,15 +726,13 @@ public class Http1ServerResponse implements HttpServerResponse, HttpResponse {
   }
 
   CookieJar cookies() {
-    synchronized (conn) {
-      // avoid double parsing
-      if (cookies == null) {
-        String cookieHeader = request.headers().get(io.vertx.core.http.HttpHeaders.COOKIE);
-        if (cookieHeader == null) {
-          cookies = new CookieJar();
-        } else {
-          cookies = new CookieJar(cookieHeader);
-        }
+    // avoid double parsing
+    if (cookies == null) {
+      String cookieHeader = request.headers().get(io.vertx.core.http.HttpHeaders.COOKIE);
+      if (cookieHeader == null) {
+        cookies = new CookieJar();
+      } else {
+        cookies = new CookieJar(cookieHeader);
       }
     }
     return cookies;
@@ -817,40 +740,36 @@ public class Http1ServerResponse implements HttpServerResponse, HttpResponse {
 
   @Override
   public HttpServerResponse addCookie(Cookie cookie) {
-    synchronized (conn) {
-      checkHeadWritten();
-      cookies().add((ServerCookie) cookie);
-    }
+    checkHeadWritten();
+    cookies().add((ServerCookie) cookie);
     return this;
   }
 
   @Override
   public @Nullable Cookie removeCookie(String name, boolean invalidate) {
-    synchronized (conn) {
-      checkHeadWritten();
-      return cookies().removeOrInvalidate(name, invalidate);
-    }
+    checkHeadWritten();
+    return cookies().removeOrInvalidate(name, invalidate);
   }
 
   @Override
   public @Nullable Cookie removeCookie(String name, String domain, String path, boolean invalidate) {
-    synchronized (conn) {
-      checkHeadWritten();
-      return cookies().removeOrInvalidate(name, domain, path, invalidate);
-    }
+    checkHeadWritten();
+    return cookies().removeOrInvalidate(name, domain, path, invalidate);
   }
 
   @Override
   public @Nullable Set<Cookie> removeCookies(String name, boolean invalidate) {
-    synchronized (conn) {
-      checkHeadWritten();
-      return (Set) cookies().removeOrInvalidateAll(name, invalidate);
-    }
+    checkHeadWritten();
+    return (Set) cookies().removeOrInvalidateAll(name, invalidate);
   }
 
   @Override
   public Future<Void> writeAltSvc(String advertisement) {
-    putHeader(io.vertx.core.http.HttpHeaders.ALT_SVC, advertisement);
+    checkHeadWritten();
+    if (headers.contains(io.vertx.core.http.HttpHeaders.ALT_SVC)) {
+      throw new IllegalStateException("An alternative service advertisement is already pending");
+    }
+    headers.set(io.vertx.core.http.HttpHeaders.ALT_SVC, advertisement);
     return context.succeededFuture();
   }
 }

@@ -23,6 +23,10 @@ public class FakeAddressResolver<B> implements AddressResolver<FakeAddress>, End
     return registration;
   }
 
+  public void unregisterAddress(String name) {
+    map.remove(name);
+  }
+
   public Set<String> addresses() {
     return map.keySet();
   }
@@ -62,6 +66,19 @@ public class FakeAddressResolver<B> implements AddressResolver<FakeAddress>, End
   public boolean isValid(FakeState<B> state) {
     FakeRegistration registration = map.get(state.name);
     return state.registration == registration;
+  }
+
+  @Override
+  public Future<FakeState<B>> refresh(FakeAddress address, FakeState<B> state) {
+    FakeRegistration registration = map.get(state.name);
+    if (registration == null) {
+      return null;
+    } else {
+      FakeState<B> refreshedState = new FakeState<>(state.name, registration, state.builder);
+      registration.state = refreshedState;
+      refreshedState.refresh();
+      return Future.succeededFuture(refreshedState);
+    }
   }
 
   @Override

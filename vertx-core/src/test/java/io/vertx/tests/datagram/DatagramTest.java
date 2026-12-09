@@ -406,9 +406,9 @@ public class DatagramTest extends VertxTestBase {
     assertEquals(options, options.setBroadcast(true));
     assertTrue(options.isBroadcast());
 
-    assertTrue(options.isLoopbackModeDisabled());
-    assertEquals(options, options.setLoopbackModeDisabled(false));
     assertFalse(options.isLoopbackModeDisabled());
+    assertEquals(options, options.setLoopbackModeDisabled(true));
+    assertTrue(options.isLoopbackModeDisabled());
 
     assertEquals(-1, options.getMulticastTimeToLive());
     rand = TestUtils.randomPositiveInt();
@@ -534,5 +534,15 @@ public class DatagramTest extends VertxTestBase {
           .onComplete(onSuccess(s -> complete()));
       }));
     await();
+  }
+
+  @Test
+  public void shouldNotThrowWhenReadingLocalAddressBeforeBind() {
+    peer1 = vertx.createDatagramSocket(new DatagramSocketOptions());
+    try {
+      peer1.localAddress();
+    } catch (Exception e) {
+      fail(e);
+    }
   }
 }

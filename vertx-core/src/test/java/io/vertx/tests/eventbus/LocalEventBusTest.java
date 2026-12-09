@@ -13,7 +13,7 @@ package io.vertx.tests.eventbus;
 
 import io.vertx.core.*;
 import io.vertx.core.eventbus.*;
-import io.vertx.core.eventbus.impl.EventBusInternal;
+import io.vertx.core.internal.eventbus.EventBusInternal;
 import io.vertx.core.eventbus.impl.MessageConsumerImpl;
 import io.vertx.core.internal.ContextInternal;
 import io.vertx.core.internal.VertxInternal;
@@ -1231,29 +1231,50 @@ public class LocalEventBusTest extends EventBusTestBase {
 
   @Test
   public void testUpdateDeliveryOptionsOnProducer() {
+    int times = 5;
+    waitFor(times);
     MessageProducer<String> producer = eb.sender(ADDRESS1);
     MessageConsumer<String> consumer = eb.<String>consumer(ADDRESS1);
-    consumer.completion().onComplete(v -> {
-      Assert.assertTrue(v.succeeded());
-      producer.write("no-header");
-    });
     consumer.handler(msg -> {
       String body = msg.body();
       Assert.assertNotNull(body);
-      switch (body) {
-        case "no-header":
-          Assert.assertNull(msg.headers().get("header-name"));
-          producer.deliveryOptions(new DeliveryOptions().addHeader("header-name", "header-value"));
-          producer.write("with-header");
-          break;
-        case "with-header":
-          Assert.assertEquals("header-value", msg.headers().get("header-name"));
+      Assert.assertEquals("header-value", msg.headers().get("header-name"));
+      complete();
+    }).completion()
+      .await();
+    producer.deliveryOptions(new DeliveryOptions().addHeader("header-name", "header-value"));
+    for (int i = 0;i < times;i++) {
+      producer.write("with-header");
+    }
+    await();
+  }
+
+  @Test
+  public void testUpdateDeliveryOptionsOnProducerWrite() {
+    int times = 5;
+    MessageProducer<String> producer = eb.sender(ADDRESS1);
+    MessageConsumer<String> consumer = eb.<String>consumer(ADDRESS1);
+    List<String> expectedHeaders = new ArrayList<>();
+    for (int i = 0;i < times;i++) {
+      expectedHeaders.add("header-value-" + i);
+    }
+    List<String> headers = new ArrayList<>();
+    consumer.handler(msg -> {
+        String body = msg.body();
+        Assert.assertNotNull(body);
+        String header = msg.headers().get("header-name");
+        Assert.assertNotNull(header);
+        headers.add(header);
+        if (headers.size() == times) {
+          Assert.assertEquals(expectedHeaders, headers);
           testComplete();
-          break;
-        default:
-          Assert.fail();
-      }
-    });
+        }
+      }).completion()
+      .await();
+    producer.deliveryOptions(new DeliveryOptions().addHeader("header-name", "header-value"));
+    for (String expectedHeader : expectedHeaders) {
+      producer.write("with-header", new DeliveryOptions().addHeader("header-name", expectedHeader));
+    }
     await();
   }
 
@@ -1490,6 +1511,42 @@ public class LocalEventBusTest extends EventBusTestBase {
     vertx.eventBus().send(ADDRESS1, "msg-2");
     vertx.runOnContext(v -> {
       consumer.resume();
+    });
+    await();
+  }
+
+  @Test
+  public void testConsumerHandlerExceptionIsReported() {
+    IllegalStateException failure = new IllegalStateException("boom");
+    Context ctx = vertx.getOrCreateContext();
+    ctx.exceptionHandler(t -> {
+      Assert.assertSame(failure, t);
+      testComplete();
+    });
+    ctx.runOnContext(v -> {
+      vertx.eventBus().<String>consumer(ADDRESS1, msg -> {
+        throw failure;
+      }).completion().onComplete(TestUtils.onSuccess(v2 -> vertx.eventBus().send(ADDRESS1, "msg")));
+    });
+    await();
+  }
+
+  @Test
+  public void testConsumerExceptionHandlerReceivesHandlerException() {
+    IllegalStateException failure = new IllegalStateException("boom");
+    Context ctx = vertx.getOrCreateContext();
+    // No context exception handler: an exception reported to the context reaches the test failure handler
+    ctx.runOnContext(v -> {
+      MessageConsumer<String> consumer = vertx.eventBus().consumer(ADDRESS1);
+      consumer.exceptionHandler(t -> {
+        Assert.assertSame(failure, t);
+        Assert.assertSame(ctx, ((ContextInternal) Vertx.currentContext()).unwrap());
+        testComplete();
+      });
+      consumer.handler(msg -> {
+        throw failure;
+      });
+      consumer.completion().onComplete(TestUtils.onSuccess(v2 -> vertx.eventBus().send(ADDRESS1, "msg")));
     });
     await();
   }

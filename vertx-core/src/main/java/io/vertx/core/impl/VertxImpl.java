@@ -19,6 +19,7 @@ import io.netty.util.internal.MathUtil;
 import io.netty.util.internal.ThreadExecutorMap;
 import io.vertx.core.Future;
 import io.vertx.core.*;
+import io.vertx.core.Closeable;
 import io.vertx.core.datagram.DatagramSocket;
 import io.vertx.core.datagram.DatagramSocketOptions;
 import io.vertx.core.datagram.impl.DatagramSocketImpl;
@@ -26,9 +27,8 @@ import io.vertx.core.dns.AddressResolverOptions;
 import io.vertx.core.dns.DnsClient;
 import io.vertx.core.dns.DnsClientOptions;
 import io.vertx.core.dns.impl.DnsClientImpl;
-import io.vertx.core.eventbus.EventBus;
 import io.vertx.core.eventbus.impl.EventBusImpl;
-import io.vertx.core.eventbus.impl.EventBusInternal;
+import io.vertx.core.internal.eventbus.EventBusInternal;
 import io.vertx.core.eventbus.impl.clustered.ClusteredEventBus;
 import io.vertx.core.file.FileSystem;
 import io.vertx.core.http.*;
@@ -37,6 +37,7 @@ import io.vertx.core.http.impl.tcp.TcpHttpClientTransport;
 import io.vertx.core.http.HttpClientConfig;
 import io.vertx.core.impl.deployment.DefaultDeploymentManager;
 import io.vertx.core.impl.deployment.DefaultDeployment;
+import io.vertx.core.internal.CloseableResource;
 import io.vertx.core.internal.deployment.Deployment;
 import io.vertx.core.internal.deployment.DeploymentContext;
 import io.vertx.core.internal.deployment.DeploymentManager;
@@ -100,26 +101,10 @@ public class VertxImpl implements VertxInternal, MetricsProvider {
   // https://github.com/eclipse-vertx/vert.x/issues/4611
 
   private static final Logger log = LoggerFactory.getLogger(VertxImpl.class);
-  private static final VarHandle INTERNAL_TIMER_HANDLER_DISPOSED;
-
-  static {
-    try {
-      INTERNAL_TIMER_HANDLER_DISPOSED = MethodHandles.lookup()
-        .findVarHandle(InternalTimerHandler.class, "disposed", boolean.class);
-    } catch (NoSuchFieldException | IllegalAccessException e) {
-      throw new IllegalArgumentException(e);
-    }
-  }
 
   static final Object[] EMPTY_CONTEXT_LOCALS = new Object[0];
   private static final String CLUSTER_MAP_NAME = "__vertx.haInfo";
-  private static final String NETTY_IO_RATIO_PROPERTY_NAME = "vertx.nettyIORatio";
-  private static final int NETTY_IO_RATIO = Integer.getInteger(NETTY_IO_RATIO_PROPERTY_NAME, 50);
   private static final VarHandle LOCALS_UPDATER = MethodHandles.arrayElementVarHandle(EventLoop[].class);
-
-  private static boolean disposedCAS(InternalTimerHandler handler) {
-    return INTERNAL_TIMER_HANDLER_DISPOSED.compareAndSet(handler, false, true);
-  }
 
   static {
     // Disable Netty's resource leak detection to reduce the performance overhead if not set by user
@@ -141,7 +126,6 @@ public class VertxImpl implements VertxInternal, MetricsProvider {
   private final VerticleManager verticleManager;
   private final FileResolver fileResolver;
   private final EventExecutorProvider eventExecutorProvider;
-  private final Map<ServerID, NetServerInternal> sharedNetServers = new HashMap<>();
   private final ContextLocal<?>[] contextLocals;
   private final List<ContextLocal<?>> contextLocalsList;
   final WorkerPool workerPool;
@@ -200,7 +184,7 @@ public class VertxImpl implements VertxInternal, MetricsProvider {
     ExecutorService internalWorkerExec = executorServiceFactory.createExecutor(internalWorkerThreadFactory, internalBlockingPoolSize, internalBlockingPoolSize);
     PoolMetrics internalBlockingPoolMetrics = metrics != null ? metrics.createPoolMetrics("worker", "vert.x-internal-blocking", internalBlockingPoolSize) : null;
 
-    ThreadFactory virtualThreadFactory = VirtualThreadSupport.VIRTUAL_THREAD_FACTORY;
+    ThreadFactory virtualThreadFactory = JdkDependent.VIRTUAL_THREAD_FACTORY;
     PoolMetrics virtualThreadWorkerPoolMetrics = metrics != null && virtualThreadFactory != null ? metrics.createPoolMetrics("worker", "vert.x-virtual-thread", -1) : null;
 
     int numberOfEventLoops = options.getEventLoopPoolSize();
@@ -212,10 +196,10 @@ public class VertxImpl implements VertxInternal, MetricsProvider {
     maxEventLoopExecTime = maxEventLoopExecuteTime;
     maxEventLoopExecTimeUnit = maxEventLoopExecuteTimeUnit;
     eventLoopThreadFactory = createThreadFactory(threadFactory, checker, useDaemonThread, maxEventLoopExecTime, maxEventLoopExecTimeUnit, "vert.x-eventloop-thread-", false);
-    eventLoopGroup = transport.eventLoopGroup(Transport.IO_EVENT_LOOP_GROUP, numberOfEventLoops, eventLoopThreadFactory, NETTY_IO_RATIO);
+    eventLoopGroup = transport.eventLoopGroup(Transport.IO_EVENT_LOOP_GROUP, numberOfEventLoops, eventLoopThreadFactory);
     // The acceptor event loop thread needs to be from a different pool otherwise can get lags in accepted connections
     // under a lot of load
-    acceptorEventLoopGroup = transport.eventLoopGroup(Transport.ACCEPTOR_EVENT_LOOP_GROUP, 1, acceptorEventLoopThreadFactory, 100);
+    acceptorEventLoopGroup = transport.eventLoopGroup(Transport.ACCEPTOR_EVENT_LOOP_GROUP, 1, acceptorEventLoopThreadFactory);
     virtualThreadExecutor = virtualThreadFactory != null ? new ThreadPerTaskExecutorService(virtualThreadFactory) : null;
     virtualThreadWorkerPool = virtualThreadFactory != null ? new WorkerPool(virtualThreadExecutor, virtualThreadWorkerPoolMetrics) : null;
     internalWorkerPool = new WorkerPool(internalWorkerExec, internalBlockingPoolMetrics);
@@ -342,12 +326,7 @@ public class VertxImpl implements VertxInternal, MetricsProvider {
 
   @Override
   public DatagramSocket createDatagramSocket(DatagramSocketOptions options) {
-    CloseFuture closeFuture = new CloseFuture(log);
-    DatagramSocketImpl so = DatagramSocketImpl.create(this, closeFuture, options);
-    closeFuture.add(so);
-    CloseFuture fut = resolveCloseFuture();
-    fut.add(closeFuture);
-    return so;
+    return DatagramSocketImpl.create(getOrCreateContext(), options);
   }
 
   public NetServerInternal createNetServer(NetServerOptions options) {
@@ -361,19 +340,15 @@ public class VertxImpl implements VertxInternal, MetricsProvider {
 
   @Override
   public NetClient createNetClient(TcpClientConfig config, ClientSSLOptions sslOptions) {
-    NetClientImpl netClient = new NetClientBuilder(this, new TcpClientConfig(config))
+    NetClientInternal netClient = new NetClientBuilder(this, new TcpClientConfig(config))
       .sslOptions(sslOptions != null ? sslOptions.copy() : null)
       .build();
-    CloseFuture fut = resolveCloseFuture();
-    fut.add(netClient);
-    return new CleanableNetClient(CleanerProvider.INSTANCE.get(), netClient);
+    return new CleanableNetClient(CleanerProvider.INSTANCE.get(), registerResource(netClient));
   }
 
   public NetClient createNetClient(NetClientOptions options) {
     NetClientImpl netClient = new NetClientBuilder(this, options).build();
-    CloseFuture fut = resolveCloseFuture();
-    fut.add(netClient);
-    return new CleanableNetClient(CleanerProvider.INSTANCE.get(), netClient);
+    return new CleanableNetClient(CleanerProvider.INSTANCE.get(), registerResource(netClient));
   }
 
   @Override
@@ -414,25 +389,14 @@ public class VertxImpl implements VertxInternal, MetricsProvider {
 
   @Override
   public WebSocketClient createWebSocketClient(WebSocketClientOptions options) {
-    CloseFuture cf = resolveCloseFuture();
-    WebSocketClient client;
-    Closeable closeable;
-    if (options.isShared()) {
-      CloseFuture closeFuture = new CloseFuture();
-      client = createSharedResource("__vertx.shared.webSocketClients", options.getName(), closeFuture, cf_ -> {
-        WebSocketClientImpl impl = createWebSocketClientImpl(options);
-        cf_.add(completion -> impl.close().onComplete(completion));
-        return impl;
-      });
-      client = new CleanableWebSocketClient(client, CleanerProvider.INSTANCE.get(), (timeout) -> closeFuture.close());
-      closeable = closeFuture;
+    CloseableResource<WebSocketClientImpl> resource;
+    if ( (options.isShared())) {
+      resource = createSharedResource("__vertx.shared.webSocketClients", options.getName(), () -> createWebSocketClientImpl(options));
     } else {
-      WebSocketClientImpl impl = createWebSocketClientImpl(options);
-      closeable = impl;
-      client = new CleanableWebSocketClient(impl, CleanerProvider.INSTANCE.get(), impl::shutdown);
+      resource = CloseableResource.of(createWebSocketClientImpl(options));
     }
-    cf.add(closeable);
-    return client;
+    resource = registerResource(resource);
+    return new CleanableWebSocketClient(cleaner(), resource);
   }
 
   private WebSocketClientImpl createWebSocketClientImpl(WebSocketClientOptions options) {
@@ -449,6 +413,7 @@ public class VertxImpl implements VertxInternal, MetricsProvider {
     NetClientInternal tcpClient = new NetClientBuilder(this, config.getTcpConfig())
       .protocol("http")
       .sslOptions(options.getSslOptions())
+      .sslEngineOptions(options.getSslEngineOptions())
       .build();
     TcpHttpClientTransport channelConnector = TcpHttpClientTransport.create(tcpClient, config, false, httpMetrics);
     return new WebSocketClientImpl(this, o, options, channelConnector, httpMetrics);
@@ -459,7 +424,7 @@ public class VertxImpl implements VertxInternal, MetricsProvider {
     return new HttpClientBuilderInternal(this);
   }
 
-  public EventBus eventBus() {
+  public EventBusInternal eventBus() {
     return eventBus;
   }
 
@@ -587,10 +552,6 @@ public class VertxImpl implements VertxInternal, MetricsProvider {
     return eventLoop;
   }
 
-  public Map<ServerID, NetServerInternal> sharedTcpServers() {
-    return sharedNetServers;
-  }
-
   @Override
   public boolean isMetricsEnabled() {
     return metrics != null;
@@ -661,6 +622,9 @@ public class VertxImpl implements VertxInternal, MetricsProvider {
                                    CloseFuture closeFuture,
                                    String deploymentID,
                                    ClassLoader tccl) {
+    if (deploymentID != null) {
+      closeFuture.add(new ContextTimerCleanupTask(closeFuture));
+    }
     return new ContextImpl(this,
       createContextLocals(),
       eventLoopExecutor,
@@ -711,16 +675,19 @@ public class VertxImpl implements VertxInternal, MetricsProvider {
       throw new IllegalArgumentException("Cannot schedule a timer with initialDelay < 0");
     }
     long timerId = timeoutCounter.getAndIncrement();
-    InternalTimerHandler task = new InternalTimerHandler(timerId, handler, periodic, context);
+    InternalTimerHandler task = new InternalTimerHandler(timerId, handler, periodic, context, addCloseHook);
     timeouts.put(timerId, task);
-    if (addCloseHook) {
-      context.addCloseHook(task);
-    }
     EventLoop el = context.nettyEventLoop();
     if (periodic) {
       task.future = el.scheduleAtFixedRate(task, initialDelay, delay, timeUnit);
     } else {
       task.future = el.schedule(task, delay, timeUnit);
+    }
+    // Recover from a race with the context timer cleanup task: it may have missed the timer or removed it before
+    // the future was assigned, in both cases the future is not cancelled
+    if (addCloseHook && context.closeFuture().isClosed()) {
+      timeouts.remove(timerId, task);
+      task.future.cancel(false);
     }
     return task.id;
   }
@@ -1029,20 +996,21 @@ public class VertxImpl implements VertxInternal, MetricsProvider {
    * This class does not rely on the internal {@link #future} for the termination to handle the worker case
    * since the actual timer {@link #handler} execution is scheduled when the {@link #future} executes.
    */
-  class InternalTimerHandler implements Handler<Void>, Closeable, Runnable {
+  class InternalTimerHandler implements Handler<Void>, Runnable {
 
     private final Handler<Long> handler;
     private final boolean periodic;
     private final long id;
     private final ContextInternal context;
-    private volatile boolean disposed;
+    private final boolean closeOnUndeploy;
     private volatile java.util.concurrent.Future<?> future;
 
-    InternalTimerHandler(long id, Handler<Long> runnable, boolean periodic, ContextInternal context) {
+    InternalTimerHandler(long id, Handler<Long> runnable, boolean periodic, ContextInternal context, boolean closeOnUndeploy) {
       this.context = context;
       this.id = id;
       this.handler = runnable;
       this.periodic = periodic;
+      this.closeOnUndeploy = closeOnUndeploy;
     }
 
     @Override
@@ -1056,44 +1024,53 @@ public class VertxImpl implements VertxInternal, MetricsProvider {
 
     public void handle(Void v) {
       if (periodic) {
-        if (!disposed) {
+        if (timeouts.containsKey(id)) {
           handler.handle(id);
         }
-      } else if (disposedCAS(this)) {
-        timeouts.remove(id);
-        try {
-          handler.handle(id);
-        } finally {
-          // Clean up after it's fired
-          context.removeCloseHook(this);
-        }
+      } else if (timeouts.remove(id, this)) {
+        handler.handle(id);
       }
     }
 
     private boolean cancel() {
-      boolean cancelled = tryCancel();
-      if (cancelled) {
-        if (context.isDeployment()) {
-          context.removeCloseHook(this);
+      if (timeouts.remove(id, this)) {
+        java.util.concurrent.Future<?> f = future;
+        if (f != null) {
+          f.cancel(false);
         }
-      }
-      return cancelled;
-    }
-
-    private boolean tryCancel() {
-      if  (disposedCAS(this)) {
-        timeouts.remove(id);
-        future.cancel(false);
         return true;
       } else {
         return false;
       }
     }
+  }
 
-    // Called via Context close hook when Verticle is undeployed
+  private class ContextTimerCleanupTask implements Closeable {
+
+    private final CloseFuture closeFuture;
+
+    ContextTimerCleanupTask(CloseFuture closeFuture) {
+      this.closeFuture = closeFuture;
+    }
+
+    @Override
     public void close(Completable<Void> completion) {
-      tryCancel();
+      for (InternalTimerHandler task : timeouts.values()) {
+        if (task.closeOnUndeploy && task.context.closeFuture() == closeFuture) {
+          task.cancel();
+        }
+      }
       completion.succeed();
+    }
+
+    @Override
+    public boolean equals(Object obj) {
+      return obj instanceof ContextTimerCleanupTask && ((ContextTimerCleanupTask) obj).closeFuture == closeFuture;
+    }
+
+    @Override
+    public int hashCode() {
+      return System.identityHashCode(closeFuture);
     }
   }
 
@@ -1114,41 +1091,25 @@ public class VertxImpl implements VertxInternal, MetricsProvider {
 
   @Override
   public synchronized WorkerExecutorImpl createSharedWorkerExecutor(String name, int poolSize, long maxExecuteTime, TimeUnit maxExecuteTimeUnit) {
-    CloseFuture execCf = new CloseFuture();
-    WorkerPool sharedWorkerPool = createSharedWorkerPool(execCf, name, poolSize, maxExecuteTime, maxExecuteTimeUnit);
-    CloseFuture parentCf = resolveCloseFuture();
-    parentCf.add(execCf);
+    CloseableResource<WorkerPool> sharedWorkerPool = createSharedWorkerPool(name, poolSize, maxExecuteTime, maxExecuteTimeUnit);
+    sharedWorkerPool = registerResource(sharedWorkerPool);
     return new WorkerExecutorImpl(this, CleanerProvider.INSTANCE.get(), sharedWorkerPool);
   }
 
-  public WorkerPool createSharedWorkerPool(String name, int poolSize, long maxExecuteTime, TimeUnit maxExecuteTimeUnit) {
-    return createSharedWorkerPool(new CloseFuture(), name, poolSize, maxExecuteTime, maxExecuteTimeUnit);
-  }
-
-  private synchronized WorkerPool createSharedWorkerPool(CloseFuture closeFuture, String name, int poolSize, long maxExecuteTime, TimeUnit maxExecuteTimeUnit) {
+  public CloseableResource<WorkerPool> createSharedWorkerPool(String name, int poolSize, long maxExecuteTime, TimeUnit maxExecuteTimeUnit) {
     if (poolSize < 1) {
       throw new IllegalArgumentException("poolSize must be > 0");
     }
     if (maxExecuteTime < 1) {
       throw new IllegalArgumentException("maxExecuteTime must be > 0");
     }
-    WorkerPool shared = createSharedResource("__vertx.shared.workerPools", name, closeFuture, cf -> {
+    Supplier<WorkerPool> factory = () -> {
       ThreadFactory workerThreadFactory = createThreadFactory(threadFactory, checker, useDaemonThread, maxExecuteTime, maxExecuteTimeUnit, name + "-", true);
       ExecutorService workerExec = executorServiceFactory.createExecutor(workerThreadFactory, poolSize, poolSize);
-      PoolMetrics workerMetrics = metrics != null ? metrics.createPoolMetrics("worker", name, poolSize) : null;
-      WorkerPool pool = new WorkerPool(workerExec, workerMetrics);
-      cf.add(completion -> {
-        pool.close();
-        completion.succeed();
-      });
-      return pool;
-    });
-    return new WorkerPool(shared.executor(), shared.metrics()) {
-      @Override
-      public void close() {
-        closeFuture.close();
-      }
+      PoolMetrics<?, ?> workerMetrics = metrics != null ? metrics.createPoolMetrics("worker", name, poolSize) : null;
+      return new WorkerPool(workerExec, workerMetrics);
     };
+    return createSharedResource("__vertx.shared.workerPools", name, factory);
   }
 
   @Override
@@ -1205,7 +1166,7 @@ public class VertxImpl implements VertxInternal, MetricsProvider {
 
   @Override
   public boolean isVirtualThreadAvailable() {
-    return VirtualThreadSupport.VIRTUAL_THREAD_AVAILABLE;
+    return JdkDependent.VIRTUAL_THREAD_AVAILABLE;
   }
 
   private CloseFuture resolveCloseFuture() {
@@ -1336,8 +1297,20 @@ public class VertxImpl implements VertxInternal, MetricsProvider {
     }
   }
 
-  public <C> C createSharedResource(String resourceKey, String resourceName, CloseFuture closeFuture, Function<CloseFuture, C> supplier) {
-    return SharedResourceHolder.createSharedResource(this, resourceKey, resourceName, closeFuture, supplier);
+  @Override
+  public <R> CloseableResource<R> registerResource(CloseableResource<R> resource) {
+    CloseFuture closeFuture = resolveCloseFuture();
+    ResourceHook<R> hook = new ResourceHook<>(closeFuture, resource);
+    if (closeFuture.add(hook)) {
+      return hook;
+    } else {
+      return null;
+    }
+  }
+
+  @Override
+  public <R extends io.vertx.core.internal.Closeable> CloseableResource<R> createSharedResource(String resourceKey, String resourceName, Supplier<R> factory) {
+    return SharedResourceHolder.createSharedResource(this, resourceKey, resourceName, factory);
   }
 
   void duplicate(ContextBase src, ContextBase dst) {

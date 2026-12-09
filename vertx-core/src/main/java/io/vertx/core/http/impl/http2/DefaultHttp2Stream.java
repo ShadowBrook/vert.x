@@ -12,37 +12,47 @@
 package io.vertx.core.http.impl.http2;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.EventLoop;
 import io.netty.handler.codec.http2.EmptyHttp2Headers;
 import io.netty.handler.stream.ChunkedInput;
+import io.netty.util.ReferenceCountUtil;
 import io.vertx.core.Future;
 import io.vertx.core.Handler;
 import io.vertx.core.MultiMap;
 import io.vertx.core.Promise;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.*;
-import io.vertx.core.http.impl.HttpFrameImpl;
-import io.vertx.core.http.impl.HttpStream;
-import io.vertx.core.http.impl.HttpUtils;
+import io.vertx.core.http.impl.*;
 import io.vertx.core.http.impl.headers.HttpHeaders;
 import io.vertx.core.http.impl.observability.StreamObserver;
+import io.vertx.core.impl.buffer.VertxByteBufAllocator;
 import io.vertx.core.internal.ContextInternal;
+import io.vertx.core.internal.streams.WriteResult;
 import io.vertx.core.internal.VertxInternal;
 import io.vertx.core.internal.buffer.BufferInternal;
 import io.vertx.core.internal.concurrent.InboundMessageQueue;
-import io.vertx.core.internal.concurrent.OutboundMessageQueue;
-import io.vertx.core.net.impl.MessageWrite;
+import io.vertx.core.http.impl.ContentDecoderHandler;
+import io.vertx.core.internal.http.ContentDecoder;
+import io.vertx.core.internal.http.ContentEncoder;
+import io.vertx.core.internal.http.FlowController;
+import io.vertx.core.internal.concurrent.WriteOp;
+import io.vertx.core.internal.streams.OutboundWriteStream;
+import io.vertx.core.internal.streams.WritableWrite;
+import io.vertx.core.internal.streams.WritePromise;
+
+import static io.vertx.core.http.impl.HttpUtils.END_OF_STREAM_2;
 
 /**
  * @author <a href="mailto:julien@julienviet.com">Julien Viet</a>
  */
-abstract class DefaultHttp2Stream<S extends DefaultHttp2Stream<S>> implements HttpStream, Http2Stream {
+abstract class DefaultHttp2Stream<S extends DefaultHttp2Stream<S>> implements HttpStream, ContentEncoder, Http2Stream, FlowController {
 
   private static final HttpHeaders EMPTY = new HttpHeaders(EmptyHttp2Headers.INSTANCE);
 
-  private final OutboundMessageQueue<MessageWrite> outboundQueue;
-  private final InboundMessageQueue<Object> inboundQueue;
+  private final OutboundWriteStream outboundQueue;
+  private final InboundMessageQueue<ByteBuf> inboundQueue;
   private final Http2Connection connection;
   protected final VertxInternal vertx;
   protected final ContextInternal context;
@@ -54,6 +64,12 @@ abstract class DefaultHttp2Stream<S extends DefaultHttp2Stream<S>> implements Ht
   private boolean headersSent;
   private boolean trailersSent;
   private boolean writable;
+  private int readable; // When negative : redeem inbound buffers immediately, otherwise the value of cumulation of
+                        // inbound buffers bytes to redeem when resuming
+
+  // Written by event-loop thread and read by context thread
+  // with an HB relationship
+  private HttpHeaders trailers;
 
   // Client context
   private StreamPriority priority;
@@ -62,16 +78,19 @@ abstract class DefaultHttp2Stream<S extends DefaultHttp2Stream<S>> implements Ht
   private Throwable failure;
   private long reset = -1L;
   private boolean first_ = true;
+  private boolean trailersDispatched;
 
   // Handlers
   private Handler<Long> resetHandler;
   private Handler<Throwable> exceptionHandler;
   private Handler<Void> closeHandler;
-  private Handler<Buffer> dataHandler;
   private Handler<MultiMap> trailersHandler;
   private Handler<HttpFrame> customFrameHandler;
   private Handler<StreamPriority> priorityChangeHandler;
   private Handler<Void> drainHandler;
+
+  // Content
+  private final ContentDecoderHandler contentHandler;
 
   DefaultHttp2Stream(Http2Connection connection, ContextInternal context) {
     this(-1, connection, context, true);
@@ -82,39 +101,28 @@ abstract class DefaultHttp2Stream<S extends DefaultHttp2Stream<S>> implements Ht
     this.vertx = context.owner();
     this.context = context;
     this.id = id_;
-    this.inboundQueue = new InboundMessageQueue<>(connection.context().eventLoop(), context.executor()) {
-      @Override
-      protected void handleMessage(Object item) {
-        if (item instanceof MultiMap) {
-          handleTrailers((MultiMap) item);
-        } else {
-          Buffer data = (Buffer) item;
-          int len = data.length();
-          connection.context().execute(len, v -> connection.consumeCredits(DefaultHttp2Stream.this.id, v));
-          handleData(data);
-        }
-      }
-    };
+    this.contentHandler = new ContentDecoderHandler(context, this);
+    this.inboundQueue = new ContentQueue(connection, context);
     this.priority = HttpUtils.DEFAULT_STREAM_PRIORITY;
     this.writable = writable;
-    this.outboundQueue = new OutboundMessageQueue<>(connection.context().executor()) {
-      // TODO implement stop drain to optimize flushes ?
+    this.readable = -1;
+    this.outboundQueue = new OutboundWriteStream(connection.context().executor()) {
       @Override
-      public boolean test(MessageWrite msg) {
+      protected boolean write(WriteOp op) {
         if (DefaultHttp2Stream.this.writable) {
-          msg.write();
+          op.write();
           return true;
         } else {
           return false;
         }
       }
       @Override
-      protected void handleDispose(MessageWrite messageWrite) {
+      protected void release(WriteOp op) {
         Throwable cause = failure;
         if (cause == null) {
           cause = HttpUtils.STREAM_CLOSED_EXCEPTION;
         }
-        messageWrite.cancel(cause);
+        op.cancel(cause);
       }
       @Override
       protected void handleDrained() {
@@ -159,6 +167,10 @@ abstract class DefaultHttp2Stream<S extends DefaultHttp2Stream<S>> implements Ht
     return context;
   }
 
+  public final ByteBufAllocator allocator() {
+    return connection.allocator();
+  }
+
   public void priority(StreamPriority streamPriority) {
     this.priority = streamPriority;
   }
@@ -182,8 +194,13 @@ abstract class DefaultHttp2Stream<S extends DefaultHttp2Stream<S>> implements Ht
       onException(goAway != null ? new HttpClosedException(goAway) : HttpUtils.STREAM_CLOSED_EXCEPTION);
     }
     connection.flushBytesWritten();
+    close();
+  }
+
+  private void close() {
     context.execute(v -> handleClose());
     outboundQueue.close();
+    inboundQueue.close();
   }
 
   public void onReset(long code) {
@@ -204,7 +221,11 @@ abstract class DefaultHttp2Stream<S extends DefaultHttp2Stream<S>> implements Ht
     if (observer != null) {
       observer.observeInboundHeaders(headers);
     }
-    context.execute(headers, this::handleHeader);
+    context.execute(headers, this::handleHeader2);
+  }
+
+  private void handleHeader2(HttpHeaders headers) {
+    handleHeader(headers);
   }
 
   public void onException(Throwable cause) {
@@ -223,9 +244,16 @@ abstract class DefaultHttp2Stream<S extends DefaultHttp2Stream<S>> implements Ht
     context.execute(new HttpFrameImpl(type, flags, payload), this::handleCustomFrame);
   }
 
-  public void onData(Buffer data) {
-    bytesRead += data.length();
-    inboundQueue.write(data);
+  public void onData(ByteBuf data) {
+    data.retain();
+    int len = data.readableBytes();
+    bytesRead += len;
+    inboundQueue.add(data);
+    if (readable < 0) {
+      connection.consumeCredits(id, len);
+    } else {
+      readable += len;
+    }
   }
 
   public void onWritabilityChanged() {
@@ -239,7 +267,7 @@ abstract class DefaultHttp2Stream<S extends DefaultHttp2Stream<S>> implements Ht
     onTrailers(EMPTY);
   }
 
-  public final void onTrailers(HttpHeaders trailers) {
+  public final void onTrailers(HttpHeaders received) {
     if (trailersReceived) {
       throw new IllegalStateException();
     }
@@ -249,27 +277,28 @@ abstract class DefaultHttp2Stream<S extends DefaultHttp2Stream<S>> implements Ht
       observer.observeInboundTrailers(bytesRead);
     }
     connection.flushBytesRead();
-    inboundQueue.write(trailers);
+    trailers = received;
+    context.emit(null, this::handleTrailers);
+    inboundQueue.add(END_OF_STREAM_2);
+  }
+
+  @Override
+  public <T> Future<T> contentDecoder(ContentDecoder<T> decoder) {
+    return contentHandler.replace(decoder);
   }
 
   public final long id() {
     return id;
   }
 
-  public final long bytesWritten() {
-    return bytesWritten;
-  }
-
-  public final long bytesRead() {
-    return bytesRead;
-  }
-
   public final boolean isWritable() {
     return outboundQueue.isWritable();
   }
 
-  public final void write(MessageWrite write) {
-    outboundQueue.write(write);
+  public final WriteResult write(WritePromise write) {
+    first_ = false;
+    outboundQueue.add(write);
+    return write;
   }
 
   public final S pause() {
@@ -294,32 +323,31 @@ abstract class DefaultHttp2Stream<S extends DefaultHttp2Stream<S>> implements Ht
     return promise.future();
   }
 
-  public final Future<Void> writeHeaders(MultiMap headers, boolean end) {
-    Promise<Void> promise = context.promise();
-    writeHeaders((HttpHeaders) headers, end, true, promise);
-    return promise.future();
+  public final WriteResult end(MultiMap headers) {
+    writeHeadIfSet(null, false);
+    return writeHeaders((HttpHeaders) headers, true, true);
   }
 
-  void writeHeaders(HttpHeaders headers, boolean end, boolean checkFlush, Promise<Void> promise) {
+  WriteResult writeHeaders(HttpHeaders headers, boolean end, boolean checkFlush) {
     if (first_) {
       first_ = false;
+      // The first write of the stream: it cannot reach the high-water mark
+      WritableWrite write = new WritableWrite(context);
       EventLoop eventLoop = connection.context().nettyEventLoop();
       if (eventLoop.inEventLoop()) {
-        writeHeaders0(headers, end, checkFlush, promise);
+        writeHeaders0(headers, end, checkFlush, write);
       } else {
-        eventLoop.execute(() -> writeHeaders0(headers, end, checkFlush, promise));
+        eventLoop.execute(() -> writeHeaders0(headers, end, checkFlush, write));
       }
+      return write;
     } else {
-      outboundQueue.write(new MessageWrite() {
+      WritePromise write = new WritePromise(context) {
         @Override
         public void write() {
-          writeHeaders0(headers, end, checkFlush, promise);
+          writeHeaders0(headers, end, checkFlush, this);
         }
-        @Override
-        public void cancel(Throwable cause) {
-          promise.fail(cause);
-        }
-      });
+      };
+      return write(write);
     }
   }
 
@@ -356,7 +384,7 @@ abstract class DefaultHttp2Stream<S extends DefaultHttp2Stream<S>> implements Ht
 
   public final void sendFile(ChunkedInput<ByteBuf> file, Promise<Void> promise) {
     bytesWritten += file.length();
-    outboundQueue.write(new MessageWrite() {
+    write(new WritePromise(context) {
       @Override
       public void write() {
         sendFile0(file, promise);
@@ -372,50 +400,83 @@ abstract class DefaultHttp2Stream<S extends DefaultHttp2Stream<S>> implements Ht
     connection.sendFile(id, file, promise);
   }
 
-  public final Future<Void> writeChunk(Buffer chunk, boolean end) {
-    Promise<Void> promise = context.promise();
-    writeData(chunk == null ? null : ((BufferInternal)chunk).getByteBuf(), end, promise);
-    return promise.future();
+  public final ContentEncoder contentEncoder() {
+    return this;
   }
 
-  public final void writeData(ByteBuf chunk, boolean end, Promise<Void> promise) {
-    write(new MessageWrite() {
+  public final WriteResult write(ByteBuf chunk) {
+    return write(chunk, false);
+  }
+
+  public final WriteResult end(ByteBuf chunk) {
+    return write(chunk, true);
+  }
+
+  public final WriteResult end() {
+    return write(null, true);
+  }
+
+  final WriteResult write(ByteBuf chunk, boolean end) {
+    WriteResult head = writeHeadIfSet(chunk, end);
+    if (head != null) {
+      return head;
+    }
+    return write(new WritePromise(context) {
       @Override
       public void write() {
-        writeData0(chunk == null ? Unpooled.EMPTY_BUFFER : chunk, end, promise);
+        writeData0(chunk == null ? Unpooled.EMPTY_BUFFER : chunk, end, this);
       }
       @Override
       public void cancel(Throwable cause) {
-        promise.fail(cause);
+        if (chunk != null) {
+          chunk.release();
+        }
+        super.cancel(cause);
       }
     });
   }
 
   void writeData0(ByteBuf buf, boolean end, Promise<Void> promise) {
-    if (reset != -1L) {
-      promise.fail("Stream reset");
-      return;
-    }
-    if (failure != null) {
-      promise.fail(failure);
-      return;
-    }
-    ByteBuf chunk;
-    if (buf == null && end) {
-      chunk = Unpooled.EMPTY_BUFFER;
-    } else {
-      chunk = buf;
-    }
-    int numOfBytes = chunk.readableBytes();
-    bytesWritten += numOfBytes;
-    if (end) {
-      trailersSent = true;
-      StreamObserver observer = observer();
-      if (observer != null) {
-        observer.observeOutboundTrailers(bytesWritten);
+    boolean written = false;
+    try {
+      if (reset != -1L) {
+        promise.fail("Stream reset");
+        return;
+      }
+      if (failure != null) {
+        promise.fail(failure);
+        return;
+      }
+      if (!headersSent) {
+        promise.fail("Headers must be sent before sending a message");
+        return;
+      }
+      if (trailersSent) {
+        promise.fail("Stream already ended");
+        return;
+      }
+      ByteBuf chunk;
+      if (buf == null && end) {
+        chunk = Unpooled.EMPTY_BUFFER;
+      } else {
+        chunk = buf;
+      }
+      int numOfBytes = chunk.readableBytes();
+      bytesWritten += numOfBytes;
+      if (end) {
+        trailersSent = true;
+        StreamObserver observer = observer();
+        if (observer != null) {
+          observer.observeOutboundTrailers(bytesWritten);
+        }
+      }
+      connection.writeData(id, chunk, end, promise);
+      written = true;
+    } finally {
+      if (!written) {
+        ReferenceCountUtil.release(buf);
       }
     }
-    connection.writeData(id, chunk, end, promise);
   }
 
   @Override
@@ -450,6 +511,7 @@ abstract class DefaultHttp2Stream<S extends DefaultHttp2Stream<S>> implements Ht
         } else {
           // Reset happening before stream allocation
           handleReset(code);
+          close();
           promise.complete();
         }
       }
@@ -468,16 +530,8 @@ abstract class DefaultHttp2Stream<S extends DefaultHttp2Stream<S>> implements Ht
     }
   }
 
-  public S dataHandler(Handler<Buffer> handler) {
-    dataHandler = handler;
-    return (S)this;
-  }
-
-  private void handleData(Buffer buf) {
-    Handler<Buffer> handler = dataHandler;
-    if (handler != null) {
-      context.dispatch(buf, handler);
-    }
+  private void handleData(ByteBuf buf) {
+    contentHandler.handle(buf);
   }
 
   public S customFrameHandler(Handler<HttpFrame> handler) {
@@ -497,11 +551,28 @@ abstract class DefaultHttp2Stream<S extends DefaultHttp2Stream<S>> implements Ht
     return (S)this;
   }
 
-  private void handleTrailers(MultiMap trailers) {
-    Handler<MultiMap> handler = trailersHandler;
-    if (handler != null) {
-      context.dispatch(trailers, handler);
+  private void handleTrailers(Void v) {
+    if (!trailersDispatched) {
+      trailersDispatched = true;
+      Handler<MultiMap> handler = trailersHandler;
+      if (handler != null) {
+        handler.handle(trailers);
+      }
     }
+  }
+
+  private void handleEnd() {
+    // Trailers are delivered before end handler is called: handleTrailers is emitted via a task before submitting the last message to the inbound queue
+    // However it is possible that when an on-going drain is in progress, the last message submitted will be executed before the trailers task executes
+    // and thus we need to recover from this race here
+    if (!trailersDispatched) {
+      trailersDispatched = true;
+      Handler<MultiMap> handler = trailersHandler;
+      if (handler != null) {
+        handler.handle(trailers);
+      }
+    }
+    contentHandler.handleEnd();
   }
 
   public S resetHandler(Handler<Long> handler) {
@@ -529,6 +600,14 @@ abstract class DefaultHttp2Stream<S extends DefaultHttp2Stream<S>> implements Ht
   }
 
   abstract void handleHeader(HttpHeaders map);
+
+  /**
+   * Write the head set on this stream with {@code chunk}, an empty or {@code null} chunk that does not end the stream
+   * writes the head alone.
+   *
+   * @return the write result or {@code null} when no head is set
+   */
+  abstract WriteResult writeHeadIfSet(ByteBuf chunk, boolean end);
 
   public S closeHandler(Handler<Void> handler) {
     closeHandler = handler;
@@ -566,4 +645,75 @@ abstract class DefaultHttp2Stream<S extends DefaultHttp2Stream<S>> implements Ht
 
   abstract StreamObserver observer();
 
+  private class ContentQueue extends InboundMessageQueue<ByteBuf> {
+    private final Http2Connection connection;
+
+    public ContentQueue(Http2Connection connection, ContextInternal context) {
+      super(connection.context().eventLoop(), context.executor());
+      this.connection = connection;
+    }
+
+    @Override
+    protected void handleResume() {
+      int len = readable;
+      readable = -1;
+      connection.consumeCredits(id, len);
+    }
+
+    @Override
+    protected void handlePause() {
+      readable = 0;
+    }
+
+    @Override
+    protected void handleMessage(ByteBuf data) {
+      if (data == END_OF_STREAM_2) {
+        handleEnd();
+      } else {
+        try {
+          handleData(data);
+        } finally {
+          // No-op for VertxHeapByteBuf
+          data.release();
+        }
+      }
+    }
+
+    @Override
+    protected ByteBuf releaseMessage(ByteBuf buf) {
+      if (buf == END_OF_STREAM_2) {
+        return END_OF_STREAM_2;
+      } else {
+        try {
+          ByteBuf buffer = VertxByteBufAllocator.DEFAULT.heapBuffer(buf.readableBytes());
+          buffer.writeBytes(buf, buf.readerIndex(), buf.readableBytes());
+          return buffer;
+        } finally {
+          buf.release();
+        }
+      }
+    }
+
+    @Override
+    protected void handleRelease(ByteBuf msg) {
+      if (msg != END_OF_STREAM_2) {
+        msg.release();
+      }
+    }
+
+    @Override
+    protected void handleConsumerClosed() {
+      if (trailers == null) {
+        Throwable cause;
+        if (reset != -1L) {
+          cause = new StreamResetException(reset);
+        } else if (failure != null) {
+          cause = failure;
+        } else {
+          cause = HttpUtils.STREAM_CLOSED_EXCEPTION;
+        }
+        contentHandler.handleClose(cause);
+      }
+    }
+  }
 }

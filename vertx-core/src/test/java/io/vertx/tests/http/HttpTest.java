@@ -12,7 +12,6 @@
 package io.vertx.tests.http;
 
 import io.netty.buffer.ByteBufUtil;
-import io.netty.channel.ConnectTimeoutException;
 import io.netty.channel.EventLoop;
 import io.netty.handler.codec.compression.DecompressionException;
 import io.netty.handler.codec.http.HttpHeaderNames;
@@ -21,6 +20,7 @@ import io.netty.handler.codec.http2.Http2Exception;
 import io.vertx.codegen.annotations.Nullable;
 import io.vertx.core.*;
 import io.vertx.core.Future;
+import io.vertx.core.Promise;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.dns.AddressResolverOptions;
 import io.vertx.core.http.*;
@@ -30,10 +30,12 @@ import io.vertx.core.http.impl.*;
 import io.vertx.core.http.impl.headers.Http1xHeaders;
 import io.vertx.core.http.impl.tcp.TcpHttpServer;
 import io.vertx.core.internal.ContextInternal;
-import io.vertx.core.internal.http.HttpClientInternal;
-import io.vertx.core.internal.net.endpoint.EndpointResolverInternal;
+import io.vertx.core.internal.VertxInternal;
+import io.vertx.core.internal.streams.WriteResult;
+import io.vertx.core.json.JsonObject;
 import io.vertx.core.net.*;
 import io.vertx.core.streams.ReadStream;
+import io.vertx.core.streams.WriteStream;
 import io.vertx.test.core.*;
 import io.vertx.test.fakedns.DnsRecord;
 import io.vertx.test.fakedns.WithDnsServer;
@@ -41,11 +43,14 @@ import io.vertx.test.fakestream.FakeStream;
 import io.vertx.test.http.HttpClientConfigurator;
 import io.vertx.test.http.HttpConfigurator;
 import io.vertx.test.http.SimpleHttpTest2;
+import io.vertx.test.tls.Cert;
 import io.vertx.tests.http.http3.Http3Test;
 import org.assertj.core.api.AbstractThrowableAssert;
 import org.junit.Assert;
+import org.junit.Assume;
 import org.junit.Test;
 
+import javax.net.ssl.SSLSession;
 import java.io.*;
 import java.net.ServerSocket;
 import java.net.URLEncoder;
@@ -63,11 +68,12 @@ import java.util.function.*;
 import java.util.stream.IntStream;
 
 import static io.vertx.core.http.HttpMethod.*;
-import static io.vertx.test.core.AssertExpectations.that;
+import static io.vertx.core.net.SocketAddress.inetSocketAddress;
 import static io.vertx.test.core.TestUtils.*;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.*;
 import static org.junit.Assume.assumeTrue;
+import static io.vertx.test.core.FutureAssert.assertThat;
 
 /**
  * @author <a href="mailto:julien@julienviet.com">Julien Viet</a>
@@ -76,6 +82,15 @@ public abstract class HttpTest extends SimpleHttpTest2 {
 
   protected HttpTest(HttpConfigurator config) {
     super(config);
+  }
+
+  @Test
+  public void testConnectionValidAfterConnect() throws Exception {
+    server.requestHandler(req -> req.response().end());
+    startServer(testAddress);
+    HttpClientConnection conn = client.connect(new HttpConnectOptions().setServer(testAddress)).await();
+    // A fresh connection must be valid: its keep-alive expiration starts at creation
+    assertTrue(((io.vertx.core.http.impl.UnpooledHttpClientConnection) conn).unwrap().isValid());
   }
 
   @Test
@@ -89,12 +104,12 @@ public abstract class HttpTest extends SimpleHttpTest2 {
       });
       startServer(testAddress, servers[i]);
     }
-    List<HttpClientConnection> connections = Collections.synchronizedList(new ArrayList<>());
+    List<HttpClientConnection> connections = new ArrayList<>();
     for (int i = 0;i < num;i++) {
-      client.connect(new HttpConnectOptions().setServer(testAddress))
-        .onComplete(TestUtils.onSuccess(connections::add));
+      connections.add(client
+        .connect(new HttpConnectOptions().setServer(testAddress))
+        .await());
     }
-    waitUntil(() -> connections.size() == 4);
     Set<String> actual = new HashSet<>();
     Set<String> expected = new HashSet<>();
     for (int i = 0;i < num;i++) {
@@ -133,20 +148,21 @@ public abstract class HttpTest extends SimpleHttpTest2 {
      Assert.fail();
     });
     startServer(testAddress);
-    client.request(requestOptions).andThen(TestUtils.onSuccess(req -> {
-      assertNullPointerException(() -> req.putHeader((String) null, "someValue"));
-      assertNullPointerException(() -> req.putHeader((CharSequence) null, "someValue"));
-      assertNullPointerException(() -> req.putHeader("someKey", (Iterable<String>) null));
-      assertNullPointerException(() -> req.write((Buffer) null));
-      assertNullPointerException(() -> req.write((String) null));
-      assertNullPointerException(() -> req.write(null, "UTF-8"));
-      assertNullPointerException(() -> req.write("someString", (String) null));
-      assertNullPointerException(() -> req.end((Buffer) null));
-      assertNullPointerException(() -> req.end((String) null));
-      assertNullPointerException(() -> req.end(null, "UTF-8"));
-      assertNullPointerException(() -> req.end("someString", (String) null));
-      assertIllegalArgumentException(() -> req.idleTimeout(0));;
-    })).await();
+    HttpClientRequest req = client
+      .request(requestOptions)
+      .await();
+    assertNullPointerException(() -> req.putHeader((String) null, "someValue"));
+    assertNullPointerException(() -> req.putHeader((CharSequence) null, "someValue"));
+    assertNullPointerException(() -> req.putHeader("someKey", (Iterable<String>) null));
+    assertNullPointerException(() -> req.write((Buffer) null));
+    assertNullPointerException(() -> req.write((String) null));
+    assertNullPointerException(() -> req.write(null, "UTF-8"));
+    assertNullPointerException(() -> req.write("someString", (String) null));
+    assertNullPointerException(() -> req.end((Buffer) null));
+    assertNullPointerException(() -> req.end((String) null));
+    assertNullPointerException(() -> req.end(null, "UTF-8"));
+    assertNullPointerException(() -> req.end("someString", (String) null));
+    assertIllegalArgumentException(() -> req.idleTimeout(0));
   }
 
   @Test
@@ -209,8 +225,8 @@ public abstract class HttpTest extends SimpleHttpTest2 {
       .request(new RequestOptions(requestOptions).setPort(server.actualPort()))
       .compose(req -> req
         .send()
+        .expecting(HttpResponseExpectation.SC_OK)
         .compose(resp -> {
-          assertEquals(200, resp.statusCode());
           return resp.body();
         }))
       .await();
@@ -232,8 +248,8 @@ public abstract class HttpTest extends SimpleHttpTest2 {
       .request(new RequestOptions(requestOptions).setPort(server.actualPort()))
       .compose(req -> req
         .send()
+        .expecting(HttpResponseExpectation.SC_OK)
         .compose(resp -> {
-          assertEquals(200, resp.statusCode());
           return resp.body();
         }))
       .await();
@@ -274,12 +290,12 @@ public abstract class HttpTest extends SimpleHttpTest2 {
         request.response().end();
       });
     startServer(testAddress);
-    SocketAddress server = SocketAddress.inetSocketAddress(port, host);
+    SocketAddress server = inetSocketAddress(port, host);
     client.request(new RequestOptions().setServer(server))
       .compose(req -> req
         .send()
+        .expecting(HttpResponseExpectation.SC_OK)
         .compose(resp -> {
-          assertEquals(200, resp.statusCode());
           return resp.body();
         }))
       .await();
@@ -522,11 +538,10 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     client.request(requestOptions)
       .compose(req -> req
         .send()
-        .map(resp -> {
-          assertEquals(200, resp.statusCode());
+        .expecting(HttpResponseExpectation.SC_OK)
+        .peek(resp -> {
           assertEquals("wibble", resp.headers().get("extraheader"));
           assertNull(resp.headers().get("removedheader"));
-          return null;
         }))
       .await();
   }
@@ -552,8 +567,8 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     Buffer body = client.request(requestOptions)
       .compose(req -> req
         .send()
+        .expecting(HttpResponseExpectation.SC_OK)
         .compose(resp -> {
-          assertEquals(200, resp.statusCode());
           assertEquals("wibble", resp.headers().get("extraheader"));
           return resp.body();
         }))
@@ -588,8 +603,8 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     startServer(testAddress);
     Buffer body = client.request(requestOptions).compose(req -> req
       .send()
+      .expecting(HttpResponseExpectation.SC_OK)
       .compose(resp -> {
-        assertEquals(200, resp.statusCode());
         assertEquals("wibble", resp.headers().get("extraheader"));
         return resp.body();
       })).await();
@@ -619,12 +634,44 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     startServer(testAddress);
     Buffer body = client.request(requestOptions).compose(req -> req
       .send()
+      .expecting(HttpResponseExpectation.SC_OK)
       .compose(resp -> {
-        assertEquals(200, resp.statusCode());
         assertEquals("wibble", resp.headers().get("extraheader"));
         return resp.body();
       })).await();
     assertEquals(Buffer.buffer(content), body);
+  }
+
+  /**
+   * The headers end handler must see the automatic headers and must be called before the cookies are added, other
+   * projects (e.g. vertx-web) rely on this behavior.
+   */
+  @Test
+  public void testResponseHeadersEndHandlerCalledAfterAutomaticHeadersAndBeforeCookies() throws Exception {
+    String content = "blah";
+    AtomicReference<String> contentLength = new AtomicReference<>();
+    AtomicReference<List<String>> setCookies = new AtomicReference<>();
+    server.requestHandler(req -> {
+      HttpServerResponse resp = req.response();
+      resp.addCookie(Cookie.cookie("the_cookie", "wibble"));
+      resp.headersEndHandler(v -> {
+        contentLength.set(resp.headers().get(HttpHeaders.CONTENT_LENGTH));
+        setCookies.set(resp.headers().getAll(HttpHeaders.SET_COOKIE));
+      });
+      resp.end(content);
+    });
+    startServer(testAddress);
+    HttpClientResponse resp = client.request(requestOptions)
+      .compose(req -> req
+        .send()
+        .expecting(HttpResponseExpectation.SC_OK)
+        .compose(r -> r.body().map(r)))
+      .await();
+    assertEquals(List.of("the_cookie=wibble"), resp.headers().getAll(HttpHeaders.SET_COOKIE));
+    // Automatic headers are set before the headers end handler is called
+    assertEquals(String.valueOf(content.length()), contentLength.get());
+    // Cookies are set after the headers end handler is called
+    assertEquals(List.of(), setCookies.get());
   }
 
   @Test
@@ -663,6 +710,97 @@ public abstract class HttpTest extends SimpleHttpTest2 {
   }
 
   @Test
+  public void testIllegalRequestURIDoesNotDepleteConnectionPool() throws Exception {
+    List<String> received = Collections.synchronizedList(new ArrayList<>());
+    server.requestHandler(req -> {
+      received.add(req.uri());
+      req.response().end();
+    });
+    startServer(testAddress);
+    client.close().await();
+    client = config.forClient()
+      .setMultiplexingLimit(1)
+      .create(vertx, new PoolOptions().setHttp1MaxSize(1).setHttp2MaxSize(1).setHttp3MaxSize(1));
+    // Warm-up request establishing the pooled connection
+    client.request(requestOptions)
+      .compose(req -> req.send().compose(HttpClientResponse::body))
+      .await(10, TimeUnit.SECONDS);
+    assertThat(client.request(new RequestOptions(requestOptions).setURI("/example/ path")))
+      .compose(req -> req.send().compose(HttpClientResponse::body))
+      .isFailure()
+      .asInstanceOf(IllegalArgumentException.class)
+      .await(10, TimeUnit.SECONDS);
+    // The pooled connection must remain usable
+    client.request(requestOptions)
+      .compose(req -> req.send().compose(HttpClientResponse::body))
+      .await(10, TimeUnit.SECONDS);
+    assertEquals(2, received.size());
+  }
+
+  @Test
+  public void testIllegalRequestURIValidationDisabled() throws Exception {
+    List<String> received = Collections.synchronizedList(new ArrayList<>());
+    server.requestHandler(req -> {
+      received.add(req.uri());
+      req.response().end();
+    });
+    startServer(testAddress);
+    client.close().await();
+    client = config.forClient()
+      .setValidateUri(false)
+      .create(vertx, new PoolOptions().setHttp1MaxSize(1).setHttp2MaxSize(1).setHttp3MaxSize(1));
+    int sc = client.request(new RequestOptions(requestOptions).setURI("/example/ path"))
+      .compose(req -> req.send().map(HttpClientResponse::statusCode))
+      .await(10, TimeUnit.SECONDS);
+    if (sc == 200) {
+      // The server accepted the raw URI (HTTP/2, HTTP/3)
+      assertEquals(List.of("/example/ path"), received);
+    } else {
+      // The server rejected the raw request line (HTTP/1.1)
+      assertEquals(400, sc);
+      assertEquals(List.of(), received);
+    }
+    // The pooled connection must remain usable
+    client.request(requestOptions)
+      .compose(req -> req.send().compose(HttpClientResponse::body))
+      .await(10, TimeUnit.SECONDS);
+    assertEquals(DEFAULT_TEST_URI, received.get(received.size() - 1));
+  }
+
+  @Test
+  public void testIllegalRequestURISetter() throws Exception {
+    server.requestHandler(req -> req.response().end(req.uri()));
+    startServer(testAddress);
+    Buffer body = client.request(requestOptions)
+      .compose(req -> {
+        try {
+          req.setURI("/example/ path");
+          fail("Setting an illegal URI should fail");
+        } catch (IllegalArgumentException expected) {
+        }
+        return req.send().compose(HttpClientResponse::body);
+      })
+      .await(10, TimeUnit.SECONDS);
+    assertEquals(DEFAULT_TEST_URI, body.toString());
+  }
+
+  @Test
+  public void testIllegalRequestURIConnectionRequest() throws Exception {
+    server.requestHandler(req -> req.response().end());
+    startServer(testAddress);
+    HttpClientConnection conn = client.connect(new HttpConnectOptions().setServer(testAddress)).await();
+    assertThat(conn.request(new RequestOptions(requestOptions).setURI("/example/ path")))
+      .compose(req -> req.send().compose(HttpClientResponse::body))
+      .isFailure()
+      .asInstanceOf(IllegalArgumentException.class)
+      .await(10, TimeUnit.SECONDS);
+    // The connection must remain usable
+    conn.request(requestOptions)
+      .compose(req -> req.send().compose(HttpClientResponse::body))
+      .await(10, TimeUnit.SECONDS);
+  }
+
+  @Test
   public void testParams() throws Exception {
     server.requestHandler(req -> {
       MultiMap params1 = req.params(true);
@@ -682,8 +820,8 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     client.request(new RequestOptions(requestOptions).setURI("/?a=1;b=2&c=3"))
       .compose(req -> req
         .send()
+        .expecting(HttpResponseExpectation.SC_OK)
         .compose(resp -> {
-          assertEquals(200, resp.statusCode());
           return resp.end();
         }))
       .await();
@@ -699,62 +837,8 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     client.request(new RequestOptions(requestOptions).setURI(uri))
       .compose(req -> req
         .send()
+        .expecting(HttpResponseExpectation.SC_OK)
         .compose(resp -> {
-          assertEquals(200, resp.statusCode());
-          return resp.end();
-        }))
-      .await();
-  }
-
-  @Test
-  public void testParamUmlauteDecoding() throws Exception {
-    testParamDecoding("\u00e4\u00fc\u00f6");
-  }
-
-  @Test
-  public void testParamPlusDecoding() throws Exception {
-    testParamDecoding("+");
-  }
-
-  @Test
-  public void testParamPercentDecoding() throws Exception {
-    testParamDecoding("%");
-  }
-
-  @Test
-  public void testParamSpaceDecoding() throws Exception {
-    testParamDecoding(" ");
-  }
-
-  @Test
-  public void testParamNormalDecoding() throws Exception {
-    testParamDecoding("hello");
-  }
-
-  @Test
-  public void testParamAltogetherDecoding() throws Exception {
-    testParamDecoding("\u00e4\u00fc\u00f6+% hello");
-  }
-
-  private void testParamDecoding(String value) throws Exception {
-
-    server.requestHandler(req -> {
-      req.setExpectMultipart(true);
-      req.endHandler(v -> {
-        MultiMap formAttributes = req.formAttributes();
-        assertEquals(value, formAttributes.get("param"));
-      });
-      req.response().end();
-    });
-    Buffer body = Buffer.buffer("param=" + URLEncoder.encode(value,"UTF-8"));
-    startServer(testAddress);
-    client
-      .request(new RequestOptions(requestOptions).setMethod(HttpMethod.PUT))
-      .compose(req -> req
-        .putHeader(HttpHeaders.CONTENT_LENGTH, String.valueOf(body.length()))
-        .putHeader(HttpHeaders.CONTENT_TYPE, HttpHeaders.APPLICATION_X_WWW_FORM_URLENCODED)
-        .send(body).compose(resp -> {
-          assertEquals(200, resp.statusCode());
           return resp.end();
         }))
       .await();
@@ -834,22 +918,73 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     testConfigureQueryParamsDecoding(
       new QueryParamDecoderConfig().setCharset(StandardCharsets.ISO_8859_1),
       "/?param=%E2%82%AC",
-      params -> {
-        String val = params.get("param");
+      request -> {
+        MultiMap defaultParams = request.params();
+        String val = defaultParams.get("param");
         assertEquals("\u00E2\u0082\u00AC", val);
       });
   }
 
   @Test
-  public void testConfigureQueryParamsSemicolonDelimiterDecoding() throws Exception {
-    MultiMap p = TestUtils.randomMultiMap(10);
+  public void testConfigureQueryParamsSemicolonDelimiterDecodingWithSemicolonDelimiterDecoding() throws Exception {
     testConfigureQueryParamsDecoding(
       new QueryParamDecoderConfig().setUseSemicolonAsDelimiter(false),
-      "/some?" + generateQueryString(p, ';'),
-      params -> {
-        assertEquals(params.size(), params.size());
+      "/some?a=b&c=d;e=f",
+      request -> {
+        Map<String, String> expected1 = Map.of("a", "b", "c", "d;e=f");
+        Map<String, String> expected2 = Map.of("a", "b", "c", "d", "e", "f");
+        MultiMap params;
+        params = request.params();
+        assertEquals(expected1.size(), params.size());
         for (Map.Entry<String, String> entry : params) {
-          assertEquals(entry.getValue(), params.get(entry.getKey()));
+          assertEquals(entry.getValue(), expected1.get(entry.getKey()));
+        }
+        params = request.params(true);
+        assertEquals(expected1.size(), params.size());
+        for (Map.Entry<String, String> entry : params) {
+          assertEquals(entry.getValue(), expected1.get(entry.getKey()));
+        }
+        params = request.params(false);
+        assertEquals(expected2.size(), params.size());
+        for (Map.Entry<String, String> entry : params) {
+          assertEquals(entry.getValue(), expected2.get(entry.getKey()));
+        }
+        params = request.params();
+        assertEquals(expected1.size(), params.size());
+        for (Map.Entry<String, String> entry : params) {
+          assertEquals(entry.getValue(), expected1.get(entry.getKey()));
+        }
+      });
+  }
+
+  @Test
+  public void testConfigureQueryParamsSemicolonDelimiterDecodingWithoutSemicolonDelimiterDecoding() throws Exception {
+    testConfigureQueryParamsDecoding(
+      new QueryParamDecoderConfig().setUseSemicolonAsDelimiter(true),
+      "/some?a=b&c=d;e=f",
+      request -> {
+        Map<String, String> expected1 = Map.of("a", "b", "c", "d", "e", "f");
+        Map<String, String> expected2 = Map.of("a", "b", "c", "d;e=f");
+        MultiMap params;
+        params = request.params();
+        assertEquals(expected1.size(), params.size());
+        for (Map.Entry<String, String> entry : params) {
+          assertEquals(entry.getValue(), expected1.get(entry.getKey()));
+        }
+        params = request.params(false);
+        assertEquals(expected1.size(), params.size());
+        for (Map.Entry<String, String> entry : params) {
+          assertEquals(entry.getValue(), expected1.get(entry.getKey()));
+        }
+        params = request.params(true);
+        assertEquals(expected2.size(), params.size());
+        for (Map.Entry<String, String> entry : params) {
+          assertEquals(entry.getValue(), expected2.get(entry.getKey()));
+        }
+        params = request.params();
+        assertEquals(expected1.size(), params.size());
+        for (Map.Entry<String, String> entry : params) {
+          assertEquals(entry.getValue(), expected1.get(entry.getKey()));
         }
       });
   }
@@ -857,62 +992,35 @@ public abstract class HttpTest extends SimpleHttpTest2 {
   @Test
   public void testConfigureQueryParamsMaxSizeDecoding() throws Exception {
     int maxSize = 10;
-    MultiMap p = TestUtils.randomMultiMap(maxSize + 1);
+    MultiMap params = TestUtils.randomMultiMap(maxSize + 1);
     testConfigureQueryParamsDecoding(
       new QueryParamDecoderConfig().setMaxSize(maxSize),
-      "/some?" + generateQueryString(p, '&'),
-      params -> {
-        assertEquals(maxSize, params.size());
-        for (Map.Entry<String, String> entry : params) {
-          assertEquals(entry.getValue(), params.get(entry.getKey()));
+      "/some?" + generateQueryString(params, '&'),
+      request -> {
+        MultiMap defaultParams = request.params();
+        assertEquals(maxSize, defaultParams.size());
+        for (Map.Entry<String, String> entry : defaultParams) {
+          assertEquals(entry.getValue(), defaultParams.get(entry.getKey()));
         }
       });
   }
 
-  private void testConfigureQueryParamsDecoding(QueryParamDecoderConfig queryParamDecoderConfig, String uri, Consumer<MultiMap> checker) throws Exception {
+  private void testConfigureQueryParamsDecoding(QueryParamDecoderConfig queryParamDecoderConfig, String uri, Consumer<HttpServerRequest> checker) throws Exception {
     server = vertx.httpServerBuilder()
       .with(config.forServer()
         .config().setQueryParamConfig(queryParamDecoderConfig))
       .with(config.forServer().sslOptions())
       .build();
-    server.requestHandler(req -> {
-      checker.accept(req.params());
-      req.response().end();
-    });
-    startServer(testAddress);
-    sendAndAwait(new RequestOptions(requestOptions).setURI(uri));
-  }
-
-  @Test
-  public void testMissingContentTypeMultipartRequest() throws Exception {
-    testInvalidMultipartRequest(null, HttpMethod.POST);
-  }
-
-  @Test
-  public void testInvalidContentTypeMultipartRequest() throws Exception {
-    testInvalidMultipartRequest("application/json", HttpMethod.POST);
-  }
-
-  @Test
-  public void testInvalidMethodMultipartRequest() throws Exception {
-    testInvalidMultipartRequest("multipart/form-data", HttpMethod.GET);
-  }
-
-  private void testInvalidMultipartRequest(String contentType, HttpMethod method) throws Exception {
-    server.requestHandler(req -> {
-      try {
-        req.setExpectMultipart(true);
-        Assert.fail();
-      } catch (IllegalStateException ignore) {
+    try {
+      server.requestHandler(req -> {
+        checker.accept(req);
         req.response().end();
-      }
-    });
-    startServer(testAddress);
-    sendAndAwait(requestOptions, req -> {
-      if (contentType != null) {
-        req.putHeader(HttpHeaders.CONTENT_TYPE, contentType);
-      }
-    });
+      });
+      startServer(testAddress);
+      sendAndAwait(new RequestOptions(requestOptions).setURI(uri));
+    } finally {
+      server.close().await();
+    }
   }
 
   @Test
@@ -940,8 +1048,8 @@ public abstract class HttpTest extends SimpleHttpTest2 {
         handler.handle(req);
         return req
           .send()
+          .expecting(HttpResponseExpectation.SC_OK)
           .compose(resp -> {
-            assertEquals(200, resp.statusCode());
             return resp.end();
           });
       })
@@ -1107,8 +1215,8 @@ public abstract class HttpTest extends SimpleHttpTest2 {
 
     List<String> respCookies = client.request(requestOptions).compose(req -> req
         .send()
+        .expecting(HttpResponseExpectation.SC_OK)
         .compose(resp -> {
-          assertEquals(200, resp.statusCode());
           return resp.end().map(v -> resp.cookies());
         }))
       .await();
@@ -1119,32 +1227,44 @@ public abstract class HttpTest extends SimpleHttpTest2 {
   }
 
   @Test
-  public void testUseRequestAfterComplete(Checkpoint checkpoint) throws Exception {
+  public void testUseRequestAfterComplete() throws Exception {
     server.requestHandler(v -> {});
 
     startServer(testAddress);
 
-    client.request(requestOptions).onComplete(TestUtils.onSuccess(req -> {
-      req.end();
+    client
+      .request(requestOptions)
+      .compose(req -> req
+        .end()
+        .peek(v -> {
+          Buffer buff = Buffer.buffer();
+          assertIllegalStateExceptionAsync(() -> req.end());
+          assertIllegalStateException(() -> req.continueHandler(h -> {}));
+          assertIllegalStateException(() -> req.drainHandler(h -> {}));
+          assertIllegalStateExceptionAsync(() -> req.end("foo"));
+          assertIllegalStateExceptionAsync(() -> req.end(buff));
+          assertIllegalStateExceptionAsync(() -> req.end("foo", "UTF-8"));
+          assertIllegalStateException(() -> req.writeHead());
+          assertIllegalStateException(() -> req.setChunked(false));
+          assertIllegalStateException(() -> req.setWriteQueueMaxSize(123));
+          assertIllegalStateExceptionAsync(() -> req.write(buff));
+          assertIllegalStateExceptionAsync(() -> req.write("foo"));
+          assertIllegalStateExceptionAsync(() -> req.write("foo", "UTF-8"));
+          assertIllegalStateExceptionAsync(() -> req.write(buff));
+          assertIllegalStateException(() -> req.writeQueueFull());
+        }))
+      .await();
+  }
 
-      Buffer buff = Buffer.buffer();
-      assertIllegalStateExceptionAsync(() -> req.end());
-      assertIllegalStateException(() -> req.continueHandler(v -> {}));
-      assertIllegalStateException(() -> req.drainHandler(v -> {}));
-      assertIllegalStateExceptionAsync(() -> req.end("foo"));
-      assertIllegalStateExceptionAsync(() -> req.end(buff));
-      assertIllegalStateExceptionAsync(() -> req.end("foo", "UTF-8"));
-      assertIllegalStateException(() -> req.writeHead());
-      assertIllegalStateException(() -> req.setChunked(false));
-      assertIllegalStateException(() -> req.setWriteQueueMaxSize(123));
-      assertIllegalStateExceptionAsync(() -> req.write(buff));
-      assertIllegalStateExceptionAsync(() -> req.write("foo"));
-      assertIllegalStateExceptionAsync(() -> req.write("foo", "UTF-8"));
-      assertIllegalStateExceptionAsync(() -> req.write(buff));
-      assertIllegalStateException(() -> req.writeQueueFull());
-
-      checkpoint.succeed();
-    }));
+  @Test
+  public void testWriteHeadTwice() throws Exception {
+    server.requestHandler(req -> req.end().onComplete(v -> req.response().end()));
+    startServer(testAddress);
+    HttpClientRequest req = client.request(new RequestOptions(requestOptions).setMethod(HttpMethod.POST)).await();
+    req.writeHead().await();
+    Future<Void> second = req.writeHead();
+    assertThatThrownBy(second::await).hasMessage("Head already sent");
+    req.end().compose(v -> req.response()).compose(HttpClientResponse::end).await();
   }
 
   @Test
@@ -1159,8 +1279,8 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     client.request(new RequestOptions(requestOptions).setMethod(HttpMethod.PUT))
       .compose(req -> req
         .send(body)
+        .expecting(HttpResponseExpectation.SC_OK)
         .compose(resp -> {
-          assertEquals(200, resp.statusCode());
           return resp.end();
         }))
       .await();
@@ -1253,11 +1373,13 @@ public abstract class HttpTest extends SimpleHttpTest2 {
           body.appendBuffer(b);
           req.write(b);
         }
-        req.end();
-        return req.response().compose(resp -> {
-          assertEquals(200, resp.statusCode());
-          return resp.end();
-        });
+        return req
+          .end()
+          .compose(v -> req.response())
+          .expecting(HttpResponseExpectation.SC_OK)
+          .compose(resp -> {
+            return resp.end();
+          });
       }).await();
   }
 
@@ -1370,13 +1492,10 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     startServer(testAddress);
     // Exception handler should be called for any requests in the pipeline if connection is closed
     for (int i = 0; i < numReqs; i++) {
-      try {
-        client.request(requestOptions)
-          .compose(HttpClientRequest::send)
-          .await();
-        Assert.fail();
-      } catch (Exception expected) {
-      }
+      assertThat(client.request(requestOptions))
+        .compose(HttpClientRequest::send)
+        .isFailure()
+        .await();
     }
   }
 
@@ -1391,14 +1510,17 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     });
     startServer(testAddress);
     // Exception handler should be called for any requests in the pipeline if connection is closed
-    client.request(requestOptions).onComplete(TestUtils.onSuccess(req -> {
-      req.send().onComplete(TestUtils.onSuccess(resp -> {
-        resp.exceptionHandler(atMostOnce(t -> {
-          checkpoint.succeed();
-        }));
-        connection.get().close();
-      }));
-    }));
+    client
+      .request(requestOptions)
+      .compose(req -> req
+        .send()
+        .compose(resp -> {
+          resp.exceptionHandler(atMostOnce(t -> {
+            checkpoint.succeed();
+          }));
+          return connection.get().close();
+        }))
+      .await();
   }
 
   @Test
@@ -1417,18 +1539,23 @@ public abstract class HttpTest extends SimpleHttpTest2 {
         }
       });
       client = createHttpClient();
-      client.request(requestOptions).onComplete(TestUtils.onSuccess(req -> {
-        req.send().onComplete(TestUtils.onSuccess(resp -> {
-          resp.handler(data -> {
+      client
+        .request(requestOptions)
+        .compose(req -> req
+          .send()
+          .map(resp -> resp.handler(data -> {
             throw cause;
-          });
-        }));
-      }));
+          })))
+        .onComplete((resp, err) -> {
+          if (err != null) {
+            checkpoint.fail(err);
+          }
+        });
     });
   }
 
   @Test
-  public void testClientExceptionHandlerCalledWhenExceptionOnBodyHandler(Checkpoint checkpoint) throws Exception {
+  public void testClientExceptionHandlerCalledWhenExceptionOnBodyHandler(Checkpoint checkpoint1, Checkpoint checkpoint2) throws Exception {
     server.requestHandler(request -> {
       request.response().end("foo");
     });
@@ -1440,89 +1567,20 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     ctx.runOnContext(v -> {
       ctx.exceptionHandler(err -> {
         if (err == cause) {
-          checkpoint.succeed();
-        }
-      });
-      client.request(requestOptions).onComplete(TestUtils.onSuccess(req -> {
-        req.send().onComplete(TestUtils.onSuccess(resp -> {
-          resp.bodyHandler(data -> {
-            throw cause;
-          });
-        }));
-      }));
-    });
-  }
-
-  @Test
-  public void testNoExceptionHandlerCalledWhenResponseEnded(Checkpoint checkpoint) throws Exception {
-    server.requestHandler(req -> {
-      HttpServerResponse resp = req.response();
-      req.exceptionHandler(err -> Assert.fail(err.getMessage()));
-      resp.exceptionHandler(err -> {
-        Assert.fail(err.getMessage());
-      });
-      resp.end();
-    });
-    startServer(testAddress);
-    client.request(requestOptions).onComplete(TestUtils.onSuccess(req -> {
-      req
-        .exceptionHandler(t -> {
-          Assert.fail("Should not be called");
-        })
-        .send().onComplete(TestUtils.onSuccess(resp -> {
-          resp.endHandler(v -> {
-            vertx
-              .timer(100)
-              .onComplete(checkpoint);
-          });
-          resp.exceptionHandler(t -> {
-            Assert.fail("Should not be called");
-          });
-        }));
-    }));
-  }
-
-  @Test
-  public void testServerExceptionHandlerOnClose(Checkpoint checkpoint1, Checkpoint checkpoint2, Checkpoint checkpoint3, Checkpoint checkpoint4) throws Exception {
-    AtomicInteger requestCount = new AtomicInteger();
-    server.requestHandler(req -> {
-      HttpServerResponse resp = req.response();
-      AtomicInteger requestExceptionHandlerCount = new AtomicInteger();
-      req.exceptionHandler(err -> {
-        if (err instanceof HttpClosedException) {
-          assertEquals(1, requestExceptionHandlerCount.incrementAndGet());
           checkpoint1.succeed();
         }
       });
-      AtomicInteger responseExceptionHandlerCount = new AtomicInteger();
-      resp.exceptionHandler(err -> {
-        if (err instanceof HttpClosedException) {
-          assertEquals(1, responseExceptionHandlerCount.incrementAndGet());
-          checkpoint2.succeed();
-        }
-      });
-      resp.endHandler(v -> {
-        Assert.fail();
-      });
-      resp.closeHandler(v -> {
-        checkpoint3.succeed();
-      });
-      AtomicInteger closeHandlerCount = new AtomicInteger();
-      req.connection().closeHandler(v -> {
-        assertEquals(1, closeHandlerCount.incrementAndGet());
-        checkpoint4.succeed();
-      });
-      requestCount.incrementAndGet();
+      client
+        .request(requestOptions)
+        .compose(req -> req
+          .send()
+          .peek(resp -> {
+            resp.bodyHandler(data -> {
+              throw cause;
+            });
+          }))
+        .onComplete(checkpoint2);
     });
-
-    startServer(testAddress);
-
-    HttpClientRequest request = client.request(new RequestOptions(requestOptions).setMethod(PUT)).await();
-    request.setChunked(true);
-    request.writeHead();
-    assertWaitUntil(() -> requestCount.get() > 0);
-    HttpConnection connection = request.connection();
-    connection.close();
   }
 
   @Test
@@ -1533,14 +1591,16 @@ public abstract class HttpTest extends SimpleHttpTest2 {
       });
     });
     startServer(testAddress);
-    client.request(new RequestOptions(requestOptions).setMethod(HttpMethod.PUT))
-      .onComplete(TestUtils.onSuccess(req -> {
-      req.setChunked(true);
-      req.exceptionHandler(err -> {
-        checkpoint.succeed();
-      });
-      req.write("chunk");
-    }));
+    client
+      .request(new RequestOptions(requestOptions).setMethod(HttpMethod.PUT))
+      .compose(req -> {
+        req.setChunked(true);
+        req.exceptionHandler(err -> {
+          checkpoint.succeed();
+        });
+        return req.write("chunk");
+      })
+      .await();
   }
 
   @Test
@@ -1551,16 +1611,19 @@ public abstract class HttpTest extends SimpleHttpTest2 {
       req.response().setChunked(true).write("chunk");
     });
     startServer(testAddress);
-    client.request(requestOptions).onComplete(TestUtils.onSuccess(req -> {
-      req.send().onComplete(TestUtils.onSuccess(resp -> {
-        resp.handler(buff -> {
-          conn.get().close();
-        });
-        resp.exceptionHandler(atMostOnce(err -> {
-          checkpoint.succeed();
-        }));
-      }));
-    }));
+    client
+      .request(requestOptions)
+      .compose(req -> req
+        .send()
+        .peek(resp -> {
+          resp.handler(buff -> {
+            conn.get().close();
+          });
+          resp.exceptionHandler(atMostOnce(err -> {
+            checkpoint.succeed();
+          }));
+        }))
+      .await();
   }
 
   @Test
@@ -1569,19 +1632,20 @@ public abstract class HttpTest extends SimpleHttpTest2 {
       req.connection().close();
     });
     startServer(testAddress);
-    client.request(requestOptions).onComplete(TestUtils.onSuccess(req -> {
-      req
-        .exceptionHandler(err -> Assert.fail(err.getMessage()))
-        .send().onComplete(TestUtils.onFailure(err -> {
-          checkpoint1.succeed();
-        }));
-      try {
-        req.exceptionHandler(err -> Assert.fail());
-        Assert.fail();
-      } catch (Exception e) {
-        checkpoint2.succeed();
-      }
-    }));
+    client.request(requestOptions)
+      .peek(req -> {
+        req.exceptionHandler(err -> Assert.fail(err.getMessage()));
+        assertThat(req.send())
+          .isFailure()
+          .verify(checkpoint1);
+        try {
+          req.exceptionHandler(err -> Assert.fail());
+          Assert.fail();
+        } catch (Exception e) {
+          checkpoint2.succeed();
+        }
+      })
+      .await();
   }
 
   @Test
@@ -1661,19 +1725,18 @@ public abstract class HttpTest extends SimpleHttpTest2 {
       req.response().end();
     });
     startServer(testAddress);
-    client.request(requestOptions)
+    MultiMap respTrailers = client.request(requestOptions)
       .compose(req -> req
         .send()
+        .expecting(HttpResponseExpectation.SC_OK)
         .compose(resp -> {
-          assertEquals(200, resp.statusCode());
           return resp.end().map(v -> resp.trailers());
         }))
-      .onComplete(TestUtils.onSuccess(respTrailers -> {
-        assertEquals(trailers.size(), respTrailers.size());
-        for (Map.Entry<String, String> entry : trailers) {
-          assertEquals(entry.getValue(), respTrailers.get(entry.getKey()));
-        }
-      })).await();
+      .await();
+    assertEquals(trailers.size(), respTrailers.size());
+    for (Map.Entry<String, String> entry : trailers) {
+      assertEquals(entry.getValue(), respTrailers.get(entry.getKey()));
+    }
   }
 
   @Test
@@ -1686,12 +1749,109 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     MultiMap trailers = client.request(requestOptions)
       .compose(req -> req
         .send()
+        .expecting(HttpResponseExpectation.SC_OK)
         .compose(resp -> {
-          assertEquals(200, resp.statusCode());
           return resp.end().map(v -> resp.trailers());
         }))
       .await();
     assertTrue(trailers.isEmpty());
+  }
+
+  @Test
+  public void testRequestTrailers(Checkpoint checkpoint) throws Exception {
+    testRequestTrailers(checkpoint, "the-body", req -> req.end("the-body"));
+  }
+
+  @Test
+  public void testRequestTrailersWithoutBody(Checkpoint checkpoint) throws Exception {
+    testRequestTrailers(checkpoint, "", HttpClientRequest::end);
+  }
+
+  @Test
+  public void testRequestTrailersStreamedBody(Checkpoint checkpoint) throws Exception {
+    testRequestTrailers(checkpoint, "the-body", req -> {
+      req.write("the-");
+      return req.end("body");
+    });
+  }
+
+  private void testRequestTrailers(Checkpoint checkpoint, String expectedBody, Function<HttpClientRequest, Future<Void>> sender) throws Exception {
+    server.requestHandler(req -> req
+      .body()
+      .peek(body -> {
+        assertEquals(expectedBody, body.toString());
+        assertEquals("foo_value", req.getTrailer("foo"));
+        assertEquals("bar_value", req.trailers().get("Bar"));
+        assertEquals(List.of("juu_value_1", "juu_value_2"), req.trailers().getAll("juu"));
+        assertNull(req.headers().get("foo"));
+      })
+      .compose(body -> req.response().end())
+      .onComplete(checkpoint));
+    startServer(testAddress);
+    client
+      .request(new RequestOptions(requestOptions).setMethod(HttpMethod.POST))
+      .compose(req -> {
+        req.putTrailer("foo", "foo_value");
+        req.trailers().set("bar", "bar_value");
+        List<String> juu = List.of("juu_value_1", "juu_value_2");
+        req.putTrailer("juu", juu);
+        Future<HttpClientResponse> response = req.response();
+        return sender
+          .apply(req)
+          .compose(v -> response)
+          .expecting(HttpResponseExpectation.SC_OK)
+          .compose(resp -> {
+            return resp.end();
+          });
+      })
+      .await();
+  }
+
+  @Test
+  public void testRequestNoTrailers(Checkpoint checkpoint) throws Exception {
+    server.requestHandler(req -> req
+      .end()
+      .peek(v -> {
+        assertTrue(req.trailers().isEmpty());
+        assertNull(req.getTrailer("foo"));
+      })
+      .compose(v -> req.response().end())
+      .onComplete(checkpoint));
+    startServer(testAddress);
+    client
+      .request(new RequestOptions(requestOptions).setMethod(HttpMethod.POST))
+      .compose(req -> req
+        .send("the-body")
+        .compose(HttpClientResponse::end))
+      .await();
+  }
+
+  @Test
+  public void testRequestForbiddenTrailer() throws Exception {
+    server.requestHandler(req -> fail("Unexpected request"));
+    startServer(testAddress);
+    for (String name : List.of("content-length", "Transfer-Encoding", "trailer", "host", "authorization", "cookie", "te")) {
+      HttpClientRequest req = client.request(new RequestOptions(requestOptions).setMethod(HttpMethod.POST)).await();
+      req.putTrailer(name, "value");
+      assertThatThrownBy(() -> req.end("the-body").await()).isInstanceOf(IllegalArgumentException.class);
+      assertThatThrownBy(() -> req.response().await());
+    }
+    HttpClientRequest req = client.request(new RequestOptions(requestOptions).setMethod(HttpMethod.POST)).await();
+    assertThatThrownBy(() -> req.putTrailer("foo", "bar\r\nhost: evil")).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> req.trailers().add("foo", "bar\r\nhost: evil")).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> req.putTrailer(":path", "/evil")).isInstanceOf(IllegalArgumentException.class);
+    assertThatThrownBy(() -> req.putTrailer("foo bar", "value")).isInstanceOf(IllegalArgumentException.class);
+    req.reset();
+  }
+
+  @Test
+  public void testConnectRequestTrailers() throws Exception {
+    server.requestHandler(req -> {});
+    startServer(testAddress);
+    HttpClientRequest req = client.request(new RequestOptions(requestOptions).setMethod(HttpMethod.CONNECT)).await();
+    assertThatThrownBy(req::trailers).isInstanceOf(IllegalStateException.class);
+    assertThatThrownBy(() -> req.putTrailer("foo", "foo_value")).isInstanceOf(IllegalStateException.class);
+    req.reset();
   }
 
   @Test
@@ -1784,13 +1944,14 @@ public abstract class HttpTest extends SimpleHttpTest2 {
       req.response().end(body);
     });
     startServer(testAddress);
-    client.request(requestOptions)
+    Buffer buff = client
+      .request(requestOptions)
       .compose(req -> req
         .send()
         .expecting(HttpResponseExpectation.SC_OK)
-        .compose(HttpClientResponse::body)
-        .expecting(that(buff -> assertEquals(body, buff))))
+        .compose(HttpClientResponse::body))
       .await();
+    assertEquals(body, buff);
   }
 
   @Test
@@ -1828,13 +1989,14 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     });
 
     startServer(testAddress);
-    client.request(requestOptions)
+    Buffer buff = client
+      .request(requestOptions)
       .compose(req -> req
         .send()
         .expecting(HttpResponseExpectation.SC_OK)
-        .compose(HttpClientResponse::body)
-        .expecting(that(buff -> assertEquals(body, buff))))
+        .compose(HttpClientResponse::body))
       .await();
+    assertEquals(body, buff);
   }
 
   @Test
@@ -1892,13 +2054,14 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     });
 
     startServer(testAddress);
-    client.request(requestOptions)
+    Buffer buff = client
+      .request(requestOptions)
       .compose(req -> req
         .send()
         .expecting(HttpResponseExpectation.SC_OK)
-        .compose(HttpClientResponse::body)
-        .expecting(that(buff -> assertEquals(body, encoding == null ? buff.toString() : buff.toString(encoding)))))
+        .compose(HttpClientResponse::body))
       .await();
+    assertEquals(body, encoding == null ? buff.toString() : buff.toString(encoding));
   }
 
   @Test
@@ -1912,17 +2075,18 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     });
 
     startServer(testAddress);
-    client.request(requestOptions)
+    Buffer buff = client
+      .request(requestOptions)
       .compose(req -> req
         .send()
         .expecting(HttpResponseExpectation.SC_OK)
-        .compose(HttpClientResponse::body)
-        .expecting(that(buff -> assertEquals(body, buff))))
+        .compose(HttpClientResponse::body))
       .await();
+    assertEquals(body, buff);
   }
 
   @Test
-  public void test100ContinueHandledAutomatically(Checkpoint checkpoint) throws Exception {
+  public void test100ContinueHandledAutomatically() throws Exception {
     Buffer toSend = TestUtils.randomBuffer(1000);
 
     server = config.forServer().setHandle100ContinueAutomatically(true).create(vertx);
@@ -1935,23 +2099,25 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     });
 
     startServer(testAddress);
-    client.request(new RequestOptions(requestOptions).setMethod(HttpMethod.PUT)).onComplete(TestUtils.onSuccess(req -> {
-      req
-        .response()
-        .compose(HttpClientResponse::end)
-        .onComplete(checkpoint);
-      req.headers().set("Expect", "100-continue");
-      req.setChunked(true);
-      req.continueHandler(v -> {
-        req.write(toSend);
-        req.end();
-      });
-      req.writeHead();
-    }));
+    client
+      .request(new RequestOptions(requestOptions).setMethod(HttpMethod.PUT))
+      .compose(req -> {
+        req.headers().set("Expect", "100-continue");
+        req.setChunked(true);
+        req.continueHandler(v -> {
+          req.write(toSend);
+          req.end();
+        });
+        return req
+          .writeHead()
+          .compose(v -> req.response())
+          .compose(HttpClientResponse::end);
+      })
+      .await();
   }
 
   @Test
-  public void test100ContinueHandledManually(Checkpoint checkpoint) throws Exception {
+  public void test100ContinueHandledManually() throws Exception {
 
     Buffer toSend = TestUtils.randomBuffer(1000);
     server.requestHandler(req -> {
@@ -1964,23 +2130,25 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     });
 
     startServer(testAddress);
-    client.request(new RequestOptions(requestOptions).setMethod(HttpMethod.PUT)).onComplete(TestUtils.onSuccess(req -> {
-      req
-        .response()
-        .compose(HttpClientResponse::end)
-        .onComplete(checkpoint);
-      req.headers().set("Expect", "100-continue");
-      req.setChunked(true);
-      req.continueHandler(v -> {
-        req.write(toSend);
-        req.end();
-      });
-      req.writeHead();
-    }));
+    client
+      .request(new RequestOptions(requestOptions).setMethod(HttpMethod.PUT))
+      .compose(req -> {
+        req.headers().set("Expect", "100-continue");
+        req.setChunked(true);
+        req.continueHandler(v -> {
+          req.write(toSend);
+          req.end();
+        });
+        return req
+          .writeHead()
+          .compose(v -> req.response())
+          .compose(HttpClientResponse::end);
+      })
+      .await();
   }
 
   @Test
-  public void test100ContinueRejectedManually(Checkpoint checkpoint) throws Exception {
+  public void test100ContinueRejectedManually() throws Exception {
 
     server.requestHandler(req -> {
       req.response().setStatusCode(405).end();
@@ -1990,19 +2158,21 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     });
 
     startServer(testAddress);
-    client.request(new RequestOptions(requestOptions).setMethod(HttpMethod.PUT)).onComplete(TestUtils.onSuccess(req -> {
-      req
-        .response()
-        .expecting(HttpResponseExpectation.SC_METHOD_NOT_ALLOWED)
-        .compose(HttpClientResponse::end)
-        .onComplete(checkpoint);
-      req.headers().set("Expect", "100-continue");
-      req.setChunked(true);
-      req.continueHandler(v -> {
-        Assert.fail("should not be called");
-      });
-      req.writeHead();
-    }));
+    client
+      .request(new RequestOptions(requestOptions).setMethod(HttpMethod.PUT))
+      .compose(req -> {
+        req.headers().set("Expect", "100-continue");
+        req.setChunked(true);
+        req.continueHandler(v -> {
+          Assert.fail("should not be called");
+        });
+        return req
+          .writeHead()
+          .compose(v -> req.response())
+          .expecting(HttpResponseExpectation.SC_METHOD_NOT_ALLOWED)
+          .compose(HttpClientResponse::end);
+      })
+      .await();
   }
 
   @Test
@@ -2014,82 +2184,80 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     client = config.forClient().setIdleTimeout(Duration.ofSeconds(1)).create(vertx);
 
     startServer(testAddress);
-    try {
-      client.request(new RequestOptions(requestOptions).setMethod(HttpMethod.PUT))
-        .compose(req -> req
-          .putHeader("Expect", "100-continue")
-          .continueHandler(v -> checkpoint.succeed())
-          .send()).await();
-      fail();
-    } catch (Exception expected) {
-    }
+    assertThat(client.request(new RequestOptions(requestOptions).setMethod(HttpMethod.PUT)))
+      .compose(req -> req
+      .putHeader("Expect", "100-continue")
+      .continueHandler(v -> checkpoint.succeed())
+      .send())
+      .isFailure()
+      .await();
   }
 
   @Test
-  public void test103EarlyHints(Checkpoint checkpoint1, Checkpoint checkpoint2) throws Exception {
+  public void test103EarlyHints(Checkpoint checkpoint) throws Exception {
 
     server.requestHandler(req -> {
       HttpServerResponse resp = req.response();
       req.pause();
-      resp.writeEarlyHints(Http1xHeaders.httpHeaders().add("wibble", "wibble-103-value"))
-        .onComplete(TestUtils.onSuccess(result -> {
+      resp
+        .writeEarlyHints(Http1xHeaders.httpHeaders().add("wibble", "wibble-103-value"))
+        .peek(result -> {
           req.resume();
           resp.putHeader("wibble", "wibble-200-value");
           req.bodyHandler(body -> {
             assertEquals("request-body", body.toString());
             resp.end("response-body");
           });
-      }));
+        })
+        .onComplete(checkpoint);
     });
 
     AtomicBoolean earlyHintsHandled = new AtomicBoolean();
 
     startServer(testAddress);
-    client.request(new RequestOptions(requestOptions).setMethod(HttpMethod.PUT))
-      .onComplete(TestUtils.onSuccess(req -> {
-        req
-          .earlyHintsHandler(earlyHintsHeaders -> {
-            assertEquals("wibble-103-value", earlyHintsHeaders.get("wibble"));
-            earlyHintsHandled.set(true);
-          })
-          .send("request-body")
-          .onComplete(TestUtils.onSuccess(resp -> {
-            assertEquals(200, resp.statusCode());
-            assertEquals("wibble-200-value", resp.headers().get("wibble"));
-            resp.endHandler(v -> {
-              assertTrue("Early hints handle check", earlyHintsHandled.get());
-              checkpoint1.succeed();
-            });
-            resp.bodyHandler(body -> {
-              assertEquals(body, Buffer.buffer("response-body"));
-              checkpoint2.succeed();
-            });
-          }));
-      }));
+    Buffer body = client
+      .request(new RequestOptions(requestOptions).setMethod(HttpMethod.PUT))
+      .compose(req -> req
+        .earlyHintsHandler(earlyHintsHeaders -> {
+          assertEquals("wibble-103-value", earlyHintsHeaders.get("wibble"));
+          earlyHintsHandled.set(true);
+        })
+        .send("request-body")
+        .expecting(HttpResponseExpectation.SC_OK)
+        .compose(resp -> {
+          assertEquals("wibble-200-value", resp.headers().get("wibble"));
+          return resp.body();
+        }))
+      .await();
+    assertEquals(Buffer.buffer("response-body"), body);
+    assertTrue("Early hints handle check", earlyHintsHandled.get());
   }
 
   @Test
   public void testClientDrainHandler(Checkpoint checkpoint) throws Exception {
     pausingServer(resumeFuture -> {
-      client.request(requestOptions).onComplete(TestUtils.onSuccess(req -> {
-        req.setChunked(true);
-        assertFalse(req.writeQueueFull());
-        req.setWriteQueueMaxSize(1000);
-        Buffer buff = TestUtils.randomBuffer(10000);
-        vertx.setPeriodic(1, id -> {
-          req.write(buff);
-          if (req.writeQueueFull()) {
-            vertx.cancelTimer(id);
-            req.drainHandler(v -> {
-              assertFalse(req.writeQueueFull());
-              checkpoint.succeed();
-            });
+      client
+        .request(requestOptions)
+        .peek(req -> {
+          req.setChunked(true);
+          assertFalse(req.writeQueueFull());
+          req.setWriteQueueMaxSize(1000);
+          Buffer buff = TestUtils.randomBuffer(10000);
+          vertx.setPeriodic(1, id -> {
+            req.write(buff);
+            if (req.writeQueueFull()) {
+              vertx.cancelTimer(id);
+              req.drainHandler(v -> {
+                assertFalse(req.writeQueueFull());
+                checkpoint.succeed();
+              });
 
-            // Tell the server to resume
-            resumeFuture.complete();
-          }
-        });
-      }));
+              // Tell the server to resume
+              resumeFuture.complete();
+            }
+          });
+        })
+        .await();
     });
   }
 
@@ -2114,14 +2282,60 @@ public abstract class HttpTest extends SimpleHttpTest2 {
   }
 
   @Test
+  public void testHttpServerResponseFlowControl(Checkpoint checkpoint) throws Exception {
+
+    Promise<Void> promise = Promise.promise();
+
+    server.requestHandler(request -> {
+      request.pause();
+      request.endHandler(v -> {
+        checkpoint.succeed();
+      });
+      promise.future().onSuccess(v -> {
+        request.resume();
+      });
+    });
+
+    startServer();
+
+    Buffer chunk = Buffer.buffer(TestUtils.randomAlphaString(1024));
+
+    client
+      .request(new RequestOptions(requestOptions).setMethod(PUT))
+      .peek(request -> exhaustControlFlowWindow(request, chunk, v -> {
+        promise.succeed();
+        request.end();
+      }))
+      .await();
+  }
+
+  private void exhaustControlFlowWindow(WriteStream<Buffer> stream, Buffer chunk, Handler<Void> done) {
+    int numWrites = 0;
+    while (!stream.writeQueueFull()) {
+      stream.write(chunk);
+      numWrites++;
+    }
+    if (numWrites > 0) {
+      vertx.setTimer(5, id -> {
+        exhaustControlFlowWindow(stream, chunk, done);
+      });
+    } else {
+      done.handle(null);
+    }
+  }
+
+  @Test
   public void testServerDrainHandler(Checkpoint checkpoint) throws Exception {
     drainingServer(checkpoint, resumeFuture -> {
-      client.request(requestOptions)
-        .compose(HttpClientRequest::send)
-        .onComplete(TestUtils.onSuccess(resp -> {
-        resp.pause();
-        resumeFuture.onComplete(ar -> resp.resume());
-      }));
+      client
+        .request(requestOptions)
+        .compose(req -> req
+          .send()
+          .peek(resp -> {
+            resp.pause();
+            resumeFuture.onComplete(ar -> resp.resume());
+          }))
+        .await();
     });
   }
 
@@ -2194,167 +2408,23 @@ public abstract class HttpTest extends SimpleHttpTest2 {
   }
 
   @Test
-  public void testHeadCanSetContentLength() throws Exception {
-    server.requestHandler(req -> {
-      assertEquals(HttpMethod.HEAD, req.method());
-      // Head never contains a body but it can contain a Content-Length header
-      // Since headers from HEAD must correspond EXACTLY with corresponding headers for GET
-      req.response().headers().set("Content-Length", String.valueOf(41));
-      req.response().end();
-    });
-    startServer(testAddress);
-    String contentLength = client.request(new RequestOptions(requestOptions).setMethod(HEAD))
-      .compose(req -> req
-        .send()
-        .expecting(HttpResponseExpectation.SC_OK)
-        .compose(resp -> resp.end().map(resp.headers().get("Content-Length"))))
-      .await();
-    assertEquals("41", contentLength);
-  }
-
-  @Test
-  public void testHeadDoesNotSetAutomaticallySetContentLengthHeader() throws Exception {
-    MultiMap respHeaders = checkEmptyHttpResponse(HttpMethod.HEAD, 200, HttpHeaders.headers());
-    assertNull(respHeaders.get("content-length"));
-    assertNull(respHeaders.get("transfer-encoding"));
-  }
-
-  @Test
-  public void testHeadAllowsContentLengthHeader() throws Exception {
-    MultiMap respHeaders = checkEmptyHttpResponse(HttpMethod.HEAD, 200, HttpHeaders.set("content-length", "34"));
-    assertEquals("34", respHeaders.get("content-length"));
-    assertNull(respHeaders.get("transfer-encoding"));
-  }
-
-  @Test
-  public void testHeadRemovesTransferEncodingHeader() throws Exception {
-    MultiMap respHeaders = checkEmptyHttpResponse(HttpMethod.HEAD, 200, HttpHeaders.set("transfer-encoding", "chunked"));
-    assertNull(respHeaders.get("content-length"));
-    assertNull(respHeaders.get("transfer-encoding"));
-  }
-
-  @Test
-  public void testNoContentRemovesContentLengthHeader() throws Exception {
-    MultiMap respHeaders = checkEmptyHttpResponse(HttpMethod.GET, 204, HttpHeaders.set("content-length", "34"));
-    assertNull(respHeaders.get("content-length"));
-    assertNull(respHeaders.get("transfer-encoding"));
-  }
-
-  @Test
-  public void testNoContentRemovesTransferEncodingHeader() throws Exception {
-    MultiMap respHeaders = checkEmptyHttpResponse(HttpMethod.GET, 204, HttpHeaders.set("transfer-encoding", "chunked"));
-    assertNull(respHeaders.get("content-length"));
-    assertNull(respHeaders.get("transfer-encoding"));
-  }
-
-  @Test
-  public void testResetContentSetsContentLengthHeader() throws Exception {
-    MultiMap respHeaders = checkEmptyHttpResponse(HttpMethod.GET, 205, HttpHeaders.headers());
-    assertEquals("0", respHeaders.get("content-length"));
-    assertNull(respHeaders.get("transfer-encoding"));
-  }
-
-  @Test
-  public void testResetContentRemovesTransferEncodingHeader() throws Exception {
-    MultiMap respHeaders = checkEmptyHttpResponse(HttpMethod.GET, 205, HttpHeaders.set("transfer-encoding", "chunked"));
-    assertEquals("0", respHeaders.get("content-length"));
-    assertNull(respHeaders.get("transfer-encoding"));
-  }
-
-  @Test
-  public void testNotModifiedDoesNotSetAutomaticallySetContentLengthHeader() throws Exception {
-    MultiMap respHeaders = checkEmptyHttpResponse(HttpMethod.GET, 304, HttpHeaders.headers());
-    assertNull(respHeaders.get("content-length"));
-    assertNull(respHeaders.get("transfer-encoding"));
-  }
-
-  @Test
-  public void testNotModifiedAllowsContentLengthHeader() throws Exception {
-    MultiMap respHeaders = checkEmptyHttpResponse(HttpMethod.GET, 304, HttpHeaders.set("content-length", "34"));
-    assertEquals("34", respHeaders.get("Content-Length"));
-    assertNull(respHeaders.get("transfer-encoding"));
-  }
-
-  @Test
-  public void testNotModifiedRemovesTransferEncodingHeader() throws Exception {
-    MultiMap respHeaders = checkEmptyHttpResponse(HttpMethod.GET, 304, HttpHeaders.set("transfer-encoding", "chunked"));
-    assertNull(respHeaders.get("content-length"));
-    assertNull(respHeaders.get("transfer-encoding"));
-  }
-
-  @Test
-  public void test1xxRemovesContentLengthHeader() throws Exception {
-    MultiMap respHeaders = checkEmptyHttpResponse(HttpMethod.GET, 102, HttpHeaders.set("content-length", "34"));
-    assertNull(respHeaders.get("content-length"));
-    assertNull(respHeaders.get("transfer-encoding"));
-  }
-
-  @Test
-  public void test1xxRemovesTransferEncodingHeader() throws Exception {
-    MultiMap respHeaders = checkEmptyHttpResponse(HttpMethod.GET, 102, HttpHeaders.set("transfer-encoding", "chunked"));
-    assertNull(respHeaders.get("content-length"));
-    assertNull(respHeaders.get("transfer-encoding"));
-  }
-
-  protected MultiMap checkEmptyHttpResponse(HttpMethod method, int sc, MultiMap reqHeaders) throws Exception {
+  public void testSetChunked() throws Exception {
     server.requestHandler(req -> {
       HttpServerResponse resp = req.response();
-      resp.setStatusCode(sc);
-      reqHeaders.remove("transfer-encoding");
-      resp.headers().addAll(reqHeaders);
+      assertFalse(resp.isChunked());
+      resp.setChunked(true);
+      assertTrue(resp.isChunked());
+      resp.setChunked(false);
+      assertFalse(resp.isChunked());
       resp.end();
     });
     startServer(testAddress);
-    Future<MultiMap> result = client
-      .request(new RequestOptions(requestOptions).setMethod(method)).compose(req ->
-        req
-          .setFollowRedirects(false)
-          .send()
-          .compose(resp ->
-            resp.body().compose(body -> {
-              if (body.length() > 0) {
-                return Future.failedFuture(new Exception());
-              } else {
-                return Future.succeededFuture(resp.headers());
-              }
-            })
-          ));
-    return result.await(20, TimeUnit.SECONDS);
-  }
-
-  @Test
-  public void testHeadHasNoContentLengthByDefault() throws Exception {
-    server.requestHandler(req -> {
-      assertEquals(HttpMethod.HEAD, req.method());
-      // By default HEAD does not have a content-length header
-      req.response().end();
-    });
-
-    startServer(testAddress);
-    client.request(new RequestOptions(requestOptions).setMethod(HttpMethod.HEAD))
+    client.request(requestOptions)
       .compose(req -> req
         .send()
-        .expecting(that(resp -> assertNull(resp.headers().get(HttpHeaders.CONTENT_LENGTH))))
+        .expecting(HttpResponseExpectation.SC_OK)
         .compose(HttpClientResponse::end))
-      .await();
-  }
-
-  @Test
-  public void testHeadButCanSetContentLength() throws Exception {
-    server.requestHandler(req -> {
-      assertEquals(HttpMethod.HEAD, req.method());
-      // By default HEAD does not have a content-length header but it can contain a content-length header
-      // if explicitly set
-      req.response().putHeader(HttpHeaders.CONTENT_LENGTH, "41").end();
-    });
-
-    startServer(testAddress);
-    client.request(new RequestOptions(requestOptions).setMethod(HttpMethod.HEAD))
-      .compose(req -> req
-        .send()
-        .expecting(that(resp -> assertEquals("41", resp.headers().get(HttpHeaders.CONTENT_LENGTH))))
-        .compose(HttpClientResponse::end))
-      .await();
+      .await(20, TimeUnit.SECONDS);
   }
 
   @Test
@@ -2447,9 +2517,12 @@ public abstract class HttpTest extends SimpleHttpTest2 {
 
     startServer(testAddress);
     client.request(new RequestOptions(requestOptions).setURI("http://www.w3.org/pub/WWW/TheProject.html"))
-      .compose(req -> req
-        .send()
-        .compose(HttpClientResponse::end))
+      .compose(req -> {
+        assertEquals("http://www.w3.org/pub/WWW/TheProject.html", req.absoluteURI());
+        return req
+          .send()
+          .compose(HttpClientResponse::end);
+      })
       .await();
   }
 
@@ -2485,17 +2558,20 @@ public abstract class HttpTest extends SimpleHttpTest2 {
       req.response().end(expected);
     });
     startServer(testAddress);
-    client.request(requestOptions).onComplete(TestUtils.onSuccess(req -> {
-      req.send().onComplete(TestUtils.onSuccess(resp -> {
-        resp.bodyHandler(body -> {
-          assertEquals(expected, body);
-          checkpoint.succeed();
-        });
-        // Check that pause resume won't call the end handler prematurely
-        resp.pause();
-        resp.resume();
-      }));
-    }));
+    client
+      .request(requestOptions)
+      .compose(req -> req
+        .send()
+        .peek(resp -> {
+          resp.bodyHandler(body -> {
+            assertEquals(expected, body);
+            checkpoint.succeed();
+          });
+          // Check that pause resume won't call the end handler prematurely
+          resp.pause();
+          resp.resume();
+        }))
+      .await();
   }
 
   @Test
@@ -2515,31 +2591,34 @@ public abstract class HttpTest extends SimpleHttpTest2 {
 
     AtomicBoolean paused = new AtomicBoolean();
     Buffer totBuff = Buffer.buffer();
-    client.request(requestOptions).onComplete(TestUtils.onSuccess(req -> {
-      req.send().onComplete(TestUtils.onSuccess(resp -> {
-        resp.pause();
-        paused.set(true);
-        resp.handler(chunk -> {
-          if (paused.get()) {
-            Assert.fail("Shouldn't receive chunks when paused");
-          } else {
-            totBuff.appendBuffer(chunk);
-          }
-        });
-        resp.endHandler(v -> {
-          if (paused.get()) {
-            Assert.fail("Shouldn't receive chunks when paused");
-          } else {
-            assertEquals(numWrites * numBytes, totBuff.length());
-            checkpoint.succeed();
-          }
-        });
-        vertx.setTimer(500, id -> {
-          paused.set(false);
-          resp.resume();
-        });
-      }));
-    }));
+    client
+      .request(requestOptions)
+      .compose(req -> req
+        .send()
+        .peek(resp -> {
+          resp.pause();
+          paused.set(true);
+          resp.handler(chunk -> {
+            if (paused.get()) {
+              Assert.fail("Shouldn't receive chunks when paused");
+            } else {
+              totBuff.appendBuffer(chunk);
+            }
+          });
+          resp.endHandler(v -> {
+            if (paused.get()) {
+              Assert.fail("Shouldn't receive chunks when paused");
+            } else {
+              assertEquals(numWrites * numBytes, totBuff.length());
+              checkpoint.succeed();
+            }
+          });
+          vertx.setTimer(500, id -> {
+            paused.set(false);
+            resp.resume();
+          });
+        }))
+      .await();
   }
 
   @Test
@@ -2583,32 +2662,36 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     });
     startServer(testAddress);
     client = config.forClient().create(vertx, new PoolOptions().setHttp1MaxSize(1));
+    List<Future<?>> futures = new ArrayList<>();
     for (int i = 0;i < num;i++) {
       int idx = i;
-      client.request(new RequestOptions(requestOptions).setURI("/" + i)).onComplete(TestUtils.onSuccess(req -> {
-        req.send().onComplete(TestUtils.onSuccess(resp -> {
-          Buffer body = Buffer.buffer();
-          Thread t = Thread.currentThread();
-          resp.handler(buff -> {
-            assertSame(t, Thread.currentThread());
-            resumes.get(idx).complete(null);
-            body.appendBuffer(buff);
-          });
-          resp.endHandler(v -> {
-            // assertEquals(data, body);
-            latch.countDown();
-          });
-          resp.pause();
-          scheduler.accept(resp::resume);
-        }));
-      }));
+      futures.add(client
+        .request(new RequestOptions(requestOptions).setURI("/" + i))
+        .compose(req -> req
+          .send()
+          .peek(resp -> {
+            Buffer body = Buffer.buffer();
+            Thread t = Thread.currentThread();
+            resp.handler(buff -> {
+              assertSame(t, Thread.currentThread());
+              resumes.get(idx).complete(null);
+              body.appendBuffer(buff);
+            });
+            resp.endHandler(v -> {
+              // assertEquals(data, body);
+              latch.countDown();
+            });
+            resp.pause();
+            scheduler.accept(resp::resume);
+          })));
     }
+    Future.all(futures).await();
     checkpoint.awaitSuccess();
   }
 
   @Test
   public void testClearPausedBuffersWhenResponseEnds() throws Exception {
-    Buffer data = TestUtils.randomBuffer(20);
+    Buffer data = Buffer.buffer(TestUtils.randomAlphaString(20));
     int num = 10;
     server.requestHandler(req -> {
       req.response().end(data);
@@ -2634,7 +2717,7 @@ public abstract class HttpTest extends SimpleHttpTest2 {
   }
 
   @Test
-  public void testPausedHttpServerRequest(Checkpoint checkpoint) throws Exception {
+  public void testPausedHttpServerRequest() throws Exception {
     CompletableFuture<Void> resumeCF = new CompletableFuture<>();
     Buffer expected = Buffer.buffer();
     server.requestHandler(req -> {
@@ -2655,21 +2738,22 @@ public abstract class HttpTest extends SimpleHttpTest2 {
       });
     });
     startServer(testAddress);
-    client.request(new RequestOptions(requestOptions).setMethod(HttpMethod.PUT))
-      .onComplete(TestUtils.onSuccess(req -> {
-        req
-          .setChunked(true)
-          .response().onComplete(TestUtils.onSuccess(resp -> {
-            resp.endHandler(v -> checkpoint.succeed());
-          }));
+    client
+      .request(new RequestOptions(requestOptions).setMethod(HttpMethod.PUT))
+      .compose(req -> {
+        req.setChunked(true);
         while (!req.writeQueueFull()) {
           Buffer buff = Buffer.buffer(TestUtils.randomAlphaString(1024));
           expected.appendBuffer(buff);
           req.write(buff);
         }
         resumeCF.complete(null);
-        req.end();
-    }));
+        return req
+          .end()
+          .compose(v -> req.response())
+          .compose(HttpClientResponse::end);
+      })
+      .await();
   }
 
   @Test
@@ -2731,31 +2815,34 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     });
     startServer(testAddress);
     client = createHttpClient(new PoolOptions().setHttp1MaxSize(1));
-    client.request(requestOptions).onComplete(TestUtils.onSuccess(req -> {
-      req.send().onComplete(TestUtils.onSuccess(resp -> {
-        AtomicBoolean ended = new AtomicBoolean();
-        AtomicBoolean paused = new AtomicBoolean();
-        resp.handler(buff -> {
-          assertEquals("small", buff.toString());
-          resp.pause();
-          paused.set(true);
-          vertx.setTimer(20, id -> {
-            assertFalse(ended.get());
-            paused.set(false);
-            if (fetching) {
-              resp.fetch(1);
-            } else {
-              resp.resume();
-            }
+    client
+      .request(requestOptions)
+      .compose(req -> req
+        .send()
+        .peek(resp -> {
+          AtomicBoolean ended = new AtomicBoolean();
+          AtomicBoolean paused = new AtomicBoolean();
+          resp.handler(buff -> {
+            assertEquals("small", buff.toString());
+            resp.pause();
+            paused.set(true);
+            vertx.setTimer(20, id -> {
+              assertFalse(ended.get());
+              paused.set(false);
+              if (fetching) {
+                resp.fetch(1);
+              } else {
+                resp.resume();
+              }
+            });
           });
-        });
-        resp.endHandler(v -> {
-          assertFalse(paused.get());
-          ended.set(true);
-          checkpoint.succeed();
-        });
-      }));
-    }));
+          resp.endHandler(v -> {
+            assertFalse(paused.get());
+            ended.set(true);
+            checkpoint.succeed();
+          });
+        }))
+      .await();
   }
 
   @Test
@@ -2795,10 +2882,106 @@ public abstract class HttpTest extends SimpleHttpTest2 {
   }
 
   @Test
+  public void testWriteAltSvc() throws Exception {
+    testWriteAltSvc(false);
+  }
+
+  @Test
+  public void testWriteAltSvcBeforeResponseHead() throws Exception {
+    testWriteAltSvc(true);
+  }
+
+  private void testWriteAltSvc(boolean advertisementFirst) throws Exception {
+    String advertisement = "h3=\":4444\"";
+    Promise<Void> written = Promise.promise();
+    server.requestHandler(req -> {
+      HttpServerResponse response = req.response();
+      if (advertisementFirst) {
+        response.writeAltSvc(advertisement).onComplete(written);
+      }
+      response.setStatusCode(202);
+      response.putHeader("foo", "bar");
+      if (!advertisementFirst) {
+        response.writeAltSvc(advertisement).onComplete(written);
+      }
+      response.end("hello");
+    });
+    startServer(testAddress);
+    Promise<String> advertised = Promise.promise();
+    assertThat(client.request(requestOptions).compose(req -> {
+      req.response().onSuccess(resp -> {
+        if (config.version() == HttpVersion.HTTP_1_1) {
+          advertised.complete(resp.getHeader(HttpHeaders.ALT_SVC));
+        } else if (config.version() == HttpVersion.HTTP_3) {
+          advertised.complete(advertisement);
+        } else {
+          resp.customFrameHandler(frame -> {
+            if (frame.type() == 0xA) {
+              // 2 bytes origin length (0) followed by the advertisement
+              advertised.tryComplete(frame.payload().getString(2, frame.payload().length()));
+            }
+          });
+        }
+      });
+      return req.send();
+    }))
+      .expecting(HttpResponseExpectation.status(202))
+      .expecting(resp -> "bar".equals(resp.getHeader("foo")))
+      .compose(HttpClientResponse::body)
+      .expecting(body -> "hello".equals(body.toString()))
+      .compose(body -> advertised.future())
+      .expecting(advertisement::equals)
+      .compose(v -> written.future())
+      .timeout(10, TimeUnit.SECONDS)
+      .await();
+  }
+
+  @Test
+  public void testWriteAltSvcTwice() throws Exception {
+    testWriteAltSvcFailure(response -> {
+      response.writeAltSvc("h3=\":4444\"");
+      assertThatThrownBy(() -> response.writeAltSvc("h3=\":4445\"")).isInstanceOf(IllegalStateException.class);
+    });
+  }
+
+  @Test
+  public void testWriteAltSvcAfterHeadWritten() throws Exception {
+    testWriteAltSvcFailure(response -> {
+      response.setChunked(true);
+      response.write("hello");
+      if (config.version() == HttpVersion.HTTP_1_1) {
+        assertThatThrownBy(() -> response.writeAltSvc("h3=\":4444\"")).isInstanceOf(IllegalStateException.class);
+      } else {
+        response.writeAltSvc("h3=\":4444\"");
+      }
+    });
+  }
+
+  private void testWriteAltSvcFailure(Handler<HttpServerResponse> scenario) throws Exception {
+    Promise<Void> checked = Promise.promise();
+    server.requestHandler(req -> {
+      HttpServerResponse response = req.response();
+      try {
+        scenario.handle(response);
+        checked.complete();
+      } catch (Throwable t) {
+        checked.fail(t);
+      }
+      response.end();
+    });
+    startServer(testAddress);
+    client.request(requestOptions)
+      .compose(HttpClientRequest::send)
+      .compose(HttpClientResponse::body)
+      .await();
+    checked.future().await();
+  }
+
+  @Test
   public void testClientMultiThreaded() throws Exception {
     int numThreads = 10;
     Thread[] threads = new Thread[numThreads];
-    CountDownLatch latch = new CountDownLatch(numThreads);
+    List<Future<?>> futures = Collections.synchronizedList(new ArrayList<>());
     server.requestHandler(req -> {
       req.response().putHeader("count", req.headers().get("count"));
       req.response().end();
@@ -2808,28 +2991,29 @@ public abstract class HttpTest extends SimpleHttpTest2 {
       int index = i;
       threads[i] = new Thread() {
         public void run() {
-          client.request(requestOptions)
-            .compose(req -> req.putHeader("count", String.valueOf(index)).send())
-            .onComplete(TestUtils.onSuccess(resp -> {
-              assertEquals(200, resp.statusCode());
-              assertEquals(String.valueOf(index), resp.headers().get("count"));
-              latch.countDown();
-            }));
+          futures.add(client
+            .request(requestOptions)
+            .compose(req -> req
+              .putHeader("count", String.valueOf(index))
+              .send()
+              .expecting(HttpResponseExpectation.SC_OK)
+              .peek(resp -> {
+                assertEquals(String.valueOf(index), resp.headers().get("count"));
+              })));
         }
       };
       threads[i].start();
     }
-    TestUtils.awaitLatch(latch);
     for (int i = 0; i < numThreads; i++) {
       threads[i].join();
     }
+    Future.all(futures).await();
   }
 
   @Test
   public void testWorkerServer() throws Exception {
     int numReq = 5; // 5 == the HTTP/1 pool max size
     AtomicBoolean owner = new AtomicBoolean();
-    CountDownLatch latch = new CountDownLatch(1);
     AtomicInteger connCount = new AtomicInteger();
     vertx.deployVerticle(() -> new VerticleBase() {
       @Override
@@ -2859,9 +3043,7 @@ public abstract class HttpTest extends SimpleHttpTest2 {
           connCount.incrementAndGet(); // No complete here as we may have 1 or 5 connections depending on the protocol
         }).listen(testAddress);
       }
-    }, new DeploymentOptions().setThreadingModel(ThreadingModel.WORKER))
-      .onComplete(TestUtils.onSuccess(id -> latch.countDown()));
-    TestUtils.awaitLatch(latch);
+    }, new DeploymentOptions().setThreadingModel(ThreadingModel.WORKER)).await();
     for (int i = 0;i < numReq;i++) {
       client.request(requestOptions)
         .compose(resp -> resp
@@ -2873,9 +3055,8 @@ public abstract class HttpTest extends SimpleHttpTest2 {
   }
 
   @Test
-  public void testClientReadStreamInWorker(Checkpoint checkpoint) throws Exception {
+  public void testClientReadStreamInWorker() throws Exception {
     int numReq = 16;
-    CountDownLatch latch = checkpoint.asLatch(numReq);
     Buffer body = Buffer.buffer(randomAlphaString(512 * 1024));
     vertx.deployVerticle(new VerticleBase() {
         @Override
@@ -2888,13 +3069,14 @@ public abstract class HttpTest extends SimpleHttpTest2 {
         }
       })
       .await(20, TimeUnit.SECONDS);
+    List<Future<?>> futures = new ArrayList<>();
     vertx.deployVerticle(new VerticleBase() {
       HttpClient client;
       @Override
       public Future<?> start() throws Exception {
         client = createHttpClient(new PoolOptions().setHttp1MaxSize(1));
         for (int i = 0; i < numReq; i++) {
-          client.request(requestOptions)
+          futures.add(client.request(requestOptions)
             .compose(req -> req
               .send()
               .compose(resp -> {
@@ -2903,28 +3085,27 @@ public abstract class HttpTest extends SimpleHttpTest2 {
                   resp.resume();
                 });
                 return resp.end();
-              }))
-            .onComplete(TestUtils.onSuccess(v -> latch.countDown()));
+              })));
         }
         return super.start();
       }
-    }, new DeploymentOptions().setThreadingModel(ThreadingModel.WORKER));
+    }, new DeploymentOptions().setThreadingModel(ThreadingModel.WORKER)).await();
+    Future.all(futures).await();
   }
 
-  @Repeat(times = 16)
   @Test
   public void testServerReadStreamInWorker(Checkpoint checkpoint) throws Exception {
     int numReq = 1;
-    CountDownLatch latch = checkpoint.asLatch(numReq);
     Buffer body = Buffer.buffer(randomAlphaString(512 * 1024));
     vertx.deployVerticle(new VerticleBase() {
         @Override
         public Future<?> start() throws Exception {
           HttpServer server = createHttpServer();
           server.requestHandler(req -> {
-            req.end().onComplete(TestUtils.onSuccess(v -> {
-              req.response().end();
-            }));
+            req
+              .end()
+              .compose(v -> req.response().end())
+              .onComplete(checkpoint);
             req.pause();
             vertx.setTimer(10, id -> {
               req.resume();
@@ -2934,17 +3115,17 @@ public abstract class HttpTest extends SimpleHttpTest2 {
         }
     }, new DeploymentOptions().setThreadingModel(ThreadingModel.WORKER))
       .await(20, TimeUnit.SECONDS);
+    List<Future<?>> futures = new ArrayList<>();
     vertx.deployVerticle(new VerticleBase() {
       HttpClient client;
       @Override
       public Future<?> start() throws Exception {
         client = createHttpClient(new PoolOptions().setHttp1MaxSize(1));
         for (int i = 0; i < numReq; i++) {
-          client.request(requestOptions).
+          futures.add(client.request(requestOptions).
             compose(req -> req
               .send(body)
-              .compose(HttpClientResponse::end))
-            .onComplete(TestUtils.onSuccess(v -> latch.countDown()));
+              .compose(HttpClientResponse::end)));
         }
         return super.start();
       }
@@ -2952,7 +3133,8 @@ public abstract class HttpTest extends SimpleHttpTest2 {
       public Future<?> stop() {
         return client.close();
       }
-    });
+    }).await();
+    Future.all(futures).await();
   }
 
   @Test
@@ -3185,14 +3367,18 @@ public abstract class HttpTest extends SimpleHttpTest2 {
         .closeHandler(v -> checkpoint.succeed());
     });
     startServer(testAddress);
-    client.request(new RequestOptions(requestOptions).setMethod(HttpMethod.POST)).onComplete(TestUtils.onSuccess(req -> {
-      req
-        .setChunked(true)
-        .write(TestUtils.randomBuffer(1024));
-      latch.future().onComplete(TestUtils.onSuccess(v -> {
-        req.connection().close();
-      }));
-    }));
+    client
+      .request(new RequestOptions(requestOptions).setMethod(HttpMethod.POST))
+      .compose(req -> {
+        req
+          .setChunked(true)
+          .write(TestUtils.randomBuffer(1024));
+        return latch
+          .future()
+          .map(req);
+      })
+      .compose(req -> req.connection().close())
+      .await();
   }
 
   @Test
@@ -3231,6 +3417,41 @@ public abstract class HttpTest extends SimpleHttpTest2 {
         .map(HttpClientResponse::statusCode))
       .await();
     assertEquals(200, (int) sc);
+  }
+
+  @Test
+  public void testFollowRedirectQueryOn301() throws Exception {
+    testFollowRedirect(HttpMethod.QUERY, HttpMethod.QUERY, 301, 200, 2,
+      "http://" + config.host() + ":" + config.port() + "/redirected",
+      "http://" + config.host() + ":" + config.port() + "/redirected");
+  }
+
+  @Test
+  public void testFollowRedirectQueryOn302() throws Exception {
+    testFollowRedirect(HttpMethod.QUERY, HttpMethod.QUERY, 302, 200, 2,
+      "http://" + config.host() + ":" + config.port() + "/redirected",
+      "http://" + config.host() + ":" + config.port() + "/redirected");
+  }
+
+  @Test
+  public void testFollowRedirectQueryOn303() throws Exception {
+    testFollowRedirect(HttpMethod.QUERY, HttpMethod.GET, 303, 200, 2,
+      "http://" + config.host() + ":" + config.port() + "/redirected",
+      "http://" + config.host() + ":" + config.port() + "/redirected");
+  }
+
+  @Test
+  public void testFollowRedirectQueryOn307() throws Exception {
+    testFollowRedirect(HttpMethod.QUERY, HttpMethod.QUERY, 307, 200, 2,
+      "http://" + config.host() + ":" + config.port() + "/redirected",
+      "http://" + config.host() + ":" + config.port() + "/redirected");
+  }
+
+  @Test
+  public void testFollowRedirectQueryOn308() throws Exception {
+    testFollowRedirect(HttpMethod.QUERY, HttpMethod.QUERY, 308, 200, 2,
+      "http://" + config.host() + ":" + config.port() + "/redirected",
+      "http://" + config.host() + ":" + config.port() + "/redirected");
   }
 
   @Test
@@ -3389,6 +3610,190 @@ public abstract class HttpTest extends SimpleHttpTest2 {
   }
 
   @Test
+  public void testFollowRedirectQueryWithBody(Checkpoint checkpoint1, Checkpoint checkpoint2) throws Exception {
+    Buffer expected = TestUtils.randomBuffer(2048);
+    server.requestHandler(req -> {
+      if ("/".equals(req.path())) {
+        assertEquals(HttpMethod.QUERY, req.method());
+        req
+          .body()
+          .peek(body -> assertEquals(expected, body))
+          .compose(body -> {
+            String scheme = req.connection().isSsl() ? "https" : "http";
+            return req.response().setStatusCode(307).putHeader(HttpHeaders.LOCATION, scheme + "://" + config.host() + ":" + config.port() + "/whatever").end();
+          })
+          .onComplete(checkpoint1);
+      } else if ("/whatever".equals(req.path())) {
+        assertEquals(HttpMethod.QUERY, req.method());
+        req
+          .body()
+          .peek(body -> assertEquals(expected, body))
+          .compose(body -> req.response().end())
+          .onComplete(checkpoint2);
+      } else {
+        req.response().setStatusCode(404).end();
+      }
+    });
+    startServer(testAddress);
+    RequestOptions opts = new RequestOptions()
+      .setMethod(QUERY)
+      .setHost(config.host())
+      .setPort(config.port());
+    client.request(opts).compose(req -> req
+        .setFollowRedirects(true)
+        .send(expected)
+        .expecting(HttpResponseExpectation.SC_OK))
+      .await();
+  }
+
+  @Test
+  public void testFollowRedirectQueryWithBodyExceedingLimit(Checkpoint checkpoint) throws Exception {
+    Buffer expected = TestUtils.randomBuffer(4 * 1024 + 1); // 4KB + 1B
+    server.requestHandler(req -> {
+      if ("/".equals(req.path())) {
+        assertEquals(HttpMethod.QUERY, req.method());
+        req
+          .body()
+          .peek(body -> assertEquals(expected, body))
+          .compose(body -> {
+            String scheme = req.connection().isSsl() ? "https" : "http";
+            return req.response().setStatusCode(307).putHeader(HttpHeaders.LOCATION, scheme + "://" + config.host() + ":" + config.port() + "/whatever").end();
+          })
+          .onComplete(checkpoint);
+      } else {
+        fail("Should not redirect");
+      }
+    });
+    startServer(testAddress);
+    RequestOptions opts = new RequestOptions()
+      .setMethod(QUERY)
+      .setHost(config.host())
+      .setPort(config.port());
+    client.request(opts).compose(req -> req
+        .setFollowRedirects(true)
+        .send(expected)
+        .expecting(HttpResponseExpectation.status(307)))
+      .await();
+  }
+
+  @Test
+  public void testFollowRedirectQueryWithConfiguredBodyExceedingLimit(Checkpoint checkpoint) throws Exception {
+    Buffer expected = TestUtils.randomBuffer(2048);
+    server.requestHandler(req -> {
+      if ("/".equals(req.path())) {
+        assertEquals(HttpMethod.QUERY, req.method());
+        req
+          .body()
+          .peek(body -> assertEquals(expected, body))
+          .compose(body -> {
+            String scheme = req.connection().isSsl() ? "https" : "http";
+            return req.response().setStatusCode(307).putHeader(HttpHeaders.LOCATION, scheme + "://" + config.host() + ":" + config.port() + "/whatever").end();
+          })
+          .onComplete(checkpoint);
+      } else {
+        fail("Should not redirect");
+      }
+    });
+    startServer(testAddress);
+    client = config.forClient().setMaxRedirectBufferSize(1024).create(vertx);
+    RequestOptions opts = new RequestOptions()
+      .setMethod(QUERY)
+      .setHost(config.host())
+      .setPort(config.port());
+    client.request(opts).compose(req -> req
+        .setFollowRedirects(true)
+        .send(expected)
+        .expecting(HttpResponseExpectation.status(307)))
+      .await();
+  }
+
+  @Test
+  public void testFollowRedirectQueryWithMultipleBuffers(Checkpoint checkpoint1, Checkpoint checkpoint2) throws Exception {
+    Buffer chunk1 = TestUtils.randomBuffer(1024);
+    Buffer chunk2 = TestUtils.randomBuffer(1024);
+    Buffer expected = Buffer.buffer().appendBuffer(chunk1).appendBuffer(chunk2);
+    server.requestHandler(req -> {
+      if ("/".equals(req.path())) {
+        assertEquals(HttpMethod.QUERY, req.method());
+        req
+          .body()
+          .peek(body -> assertEquals(expected, body))
+          .compose(body -> {
+            String scheme = req.connection().isSsl() ? "https" : "http";
+            return req.response().setStatusCode(307).putHeader(HttpHeaders.LOCATION, scheme + "://" + config.host() + ":" + config.port() + "/whatever").end();
+          })
+          .onComplete(checkpoint1);
+      } else if ("/whatever".equals(req.path())) {
+        assertEquals(HttpMethod.QUERY, req.method());
+        req
+          .body()
+          .peek(body -> assertEquals(expected, body))
+          .compose(body -> req.response().end())
+          .onComplete(checkpoint2);
+      } else {
+        req.response().setStatusCode(404).end();
+      }
+    });
+    startServer(testAddress);
+    RequestOptions opts = new RequestOptions()
+      .setMethod(QUERY)
+      .setHost(config.host())
+      .setPort(config.port());
+    client.request(opts).compose(req -> {
+      req.setFollowRedirects(true);
+      req.write(chunk1);
+      return req
+        .end(chunk2)
+        .compose(v -> req.response())
+        .expecting(HttpResponseExpectation.SC_OK);
+    }).await();
+  }
+
+  @Test
+  public void testFollowRedirectQueryWithStream(Checkpoint checkpoint1, Checkpoint checkpoint2) throws Exception {
+    Buffer chunk1 = TestUtils.randomBuffer(1024);
+    Buffer chunk2 = TestUtils.randomBuffer(1024);
+    Buffer expected = Buffer.buffer().appendBuffer(chunk1).appendBuffer(chunk2);
+    server.requestHandler(req -> {
+      if ("/".equals(req.path())) {
+        assertEquals(HttpMethod.QUERY, req.method());
+        req
+          .body()
+          .peek(body -> assertEquals(expected, body))
+          .compose(body -> {
+            String scheme = req.connection().isSsl() ? "https" : "http";
+            return req.response().setStatusCode(307).putHeader(HttpHeaders.LOCATION, scheme + "://" + config.host() + ":" + config.port() + "/whatever").end();
+          })
+          .onComplete(checkpoint1);
+      } else if ("/whatever".equals(req.path())) {
+        assertEquals(HttpMethod.QUERY, req.method());
+        req
+          .body()
+          .peek(body -> assertEquals(expected, body))
+          .compose(body -> req.response().end())
+          .onComplete(checkpoint2);
+      } else {
+        req.response().setStatusCode(404).end();
+      }
+    });
+    startServer(testAddress);
+    FakeStream<Buffer> stream = new FakeStream<>();
+    stream.pause();
+    RequestOptions opts = new RequestOptions()
+      .setMethod(QUERY)
+      .setHost(config.host())
+      .setPort(config.port());
+    Future<HttpClientResponse> responseFuture = client.request(opts).compose(req -> {
+      req.setFollowRedirects(true);
+      return req.send(stream);
+    });
+    stream.write(chunk1);
+    stream.write(chunk2);
+    stream.end();
+    responseFuture.compose(HttpClientResponse::end).await();
+  }
+
+  @Test
   public void testFollowRedirectWithBody() throws Exception {
     testFollowRedirectWithBody(Function.identity());
   }
@@ -3504,16 +3909,16 @@ public abstract class HttpTest extends SimpleHttpTest2 {
   }
 
   @Test
-  public void testFollowRedirectWithRequestNotEnded(Checkpoint checkpoint) throws Exception {
-    testFollowRedirectWithRequestNotEnded(checkpoint, false);
+  public void testFollowRedirectWithRequestNotEnded(Checkpoint checkpoint1, Checkpoint checkpoint2, Checkpoint checkpoint3) throws Exception {
+    testFollowRedirectWithRequestNotEnded(checkpoint1, checkpoint2, checkpoint3, false);
   }
 
   @Test
-  public void testFollowRedirectWithRequestNotEndedFailing(Checkpoint checkpoint) throws Exception {
-    testFollowRedirectWithRequestNotEnded(checkpoint, true);
+  public void testFollowRedirectWithRequestNotEndedFailing(Checkpoint checkpoint1, Checkpoint checkpoint2, Checkpoint checkpoint3) throws Exception {
+    testFollowRedirectWithRequestNotEnded(checkpoint1, checkpoint2, checkpoint3, true);
   }
 
-  private void testFollowRedirectWithRequestNotEnded(Checkpoint checkpoint1, boolean expectFail) throws Exception {
+  private void testFollowRedirectWithRequestNotEnded(Checkpoint checkpoint1, Checkpoint checkpoint2, Checkpoint checkpoint3, boolean expectFail) throws Exception {
     Buffer buff1 = Buffer.buffer(TestUtils.randomAlphaString(2048));
     Buffer buff2 = Buffer.buffer(TestUtils.randomAlphaString(2048));
     Buffer expected = Buffer.buffer().appendBuffer(buff1).appendBuffer(buff2);
@@ -3532,9 +3937,12 @@ public abstract class HttpTest extends SimpleHttpTest2 {
               resp
                 .setChunked(true)
                 .write("whatever")
-                .onComplete(TestUtils.onSuccess(v -> req.response().reset()));
+                .compose(v -> req.response().reset())
+                .onComplete(checkpoint2);
             } else {
-              resp.end();
+              resp
+                .end()
+                .onComplete(checkpoint2);
             }
             latch.complete();
           }
@@ -3547,8 +3955,10 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     });
     startServer(testAddress);
     AtomicBoolean called = new AtomicBoolean();
-    client.request(new RequestOptions(requestOptions)
-      .setMethod(HttpMethod.PUT)).onComplete(TestUtils.onSuccess(req -> {
+    client
+      .request(new RequestOptions(requestOptions)
+        .setMethod(HttpMethod.PUT))
+      .peek(req -> {
         req.response().onComplete(ar -> {
           assertEquals(expectFail, ar.failed());
           if (ar.succeeded()) {
@@ -3561,19 +3971,23 @@ public abstract class HttpTest extends SimpleHttpTest2 {
             }
           }
         });
-        latch.future().onComplete(TestUtils.onSuccess(v -> {
-          // Wait so we end the request while having received the server response (but we can't be notified)
-          if (!expectFail) {
-            vertx.setTimer(500, id -> {
-              req.end(buff2);
-            });
-          }
-        }));
+        latch
+          .future()
+          .peek(v -> {
+            // Wait so we end the request while having received the server response (but we can't be notified)
+            if (!expectFail) {
+              vertx.setTimer(500, id -> {
+                req.end(buff2);
+              });
+            }
+          })
+          .onComplete(checkpoint3);
         req
           .setFollowRedirects(true)
           .setChunked(true)
           .write(buff1);
-    }));
+      })
+      .await();
   }
 
   @Test
@@ -3598,18 +4012,17 @@ public abstract class HttpTest extends SimpleHttpTest2 {
       .setHost(config.host())
       .setPort(config.port())
       .setURI("/somepath");
-    client.request(opts).compose(req -> {
-      req
+    client
+      .request(opts)
+      .compose(req -> req
         .setFollowRedirects(true)
         .putHeader("Content-Length", "" + expected.length())
-        .writeHead().onComplete(TestUtils.onSuccess(v -> {
-        req.end(expected);
-      }));
-      return req
-        .response()
+        .writeHead()
+        .compose(v -> req.end(expected))
+        .compose(v -> req.response())
         .expecting(HttpResponseExpectation.SC_OK)
-        .compose(HttpClientResponse::end);
-    }).await();
+        .compose(HttpClientResponse::end))
+      .await();
   }
 
   @Test
@@ -3629,17 +4042,19 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     client.request(requestOptions)
       .compose(req -> {
         req.setFollowRedirects(true);
-        return req.send().compose(resp -> {
-          assertEquals(17, numberOfRequests.get());
-          assertEquals(301, resp.statusCode());
-          assertEquals("/otherpath", resp.request().path());
-          return resp.end();
-        });
+        return req
+          .send()
+          .expecting(HttpResponseExpectation.SC_MOVED_PERMANENTLY)
+          .compose(resp -> {
+            assertEquals(17, numberOfRequests.get());
+            assertEquals("/otherpath", resp.request().path());
+            return resp.end();
+          });
       }).await();
   }
 
   @Test
-  public void testFollowRedirectPropagatesTimeout(Checkpoint checkpoint) throws Exception {
+  public void testFollowRedirectPropagatesTimeout() throws Exception {
     assumeTrue(testAddress.isInetSocket());
     AtomicInteger redirections = new AtomicInteger();
     server.requestHandler(req -> {
@@ -3651,23 +4066,19 @@ public abstract class HttpTest extends SimpleHttpTest2 {
       }
     });
     startServer(testAddress);
-    AtomicBoolean done = new AtomicBoolean();
-    client.request(new RequestOptions(requestOptions)
-      .setIdleTimeout(500)).onComplete(TestUtils.onSuccess(req -> {
-      req
+    assertThat(client.request(new RequestOptions(requestOptions)
+      .setIdleTimeout(500)))
+      .compose(req -> req
         .setFollowRedirects(true)
-        .send()
-        .onComplete(TestUtils.onFailure(t -> {
-        if (done.compareAndSet(false, true)) {
-          assertEquals(2, redirections.get());
-          checkpoint.succeed();
-        }
-      }));
-    }));
+        .send())
+      .isFailure()
+      .asInstanceOf(TimeoutException.class)
+      .peek(t -> assertEquals(2, redirections.get()))
+      .await();
   }
 
   @Test
-  public void testFollowRedirectHost(Checkpoint checkpoint1, Checkpoint checkpoint2) throws Exception {
+  public void testFollowRedirectHost(Checkpoint checkpoint) throws Exception {
     int port = config.port() + 1;
     AtomicInteger redirects = new AtomicInteger();
     server.requestHandler(req -> {
@@ -3680,26 +4091,24 @@ public abstract class HttpTest extends SimpleHttpTest2 {
       assertEquals(1, redirects.get());
       assertEquals(req.scheme() + "://localhost:" + port + "/whatever", req.absoluteURI());
       req.response().end();
-      checkpoint1.succeed();
+      checkpoint.succeed();
     });
-    startServer(SocketAddress.inetSocketAddress(port, testAddress.host()), server2);
-    client.request(requestOptions)
+    startServer(inetSocketAddress(port, testAddress.host()), server2);
+    HttpClientResponse resp = client
+      .request(requestOptions)
       .compose(req -> req
         .setFollowRedirects(true)
         // .setAuthority("localhost:" + options.getPort())
-        .send()
-      )
-      .onComplete(TestUtils.onSuccess(resp -> {
-        String scheme = resp.request().connection().isSsl() ? "https" : "http";
-        assertEquals(scheme + "://localhost:" + port + "/whatever", resp.request().absoluteURI());
-        checkpoint2.succeed();
-      }));
+        .send())
+      .await();
+    String scheme = resp.request().connection().isSsl() ? "https" : "http";
+    assertEquals(scheme + "://localhost:" + port + "/whatever", resp.request().absoluteURI());
   }
 
   @Test
   public void testFollowRedirectWithCustomHandler(Checkpoint checkpoint1, Checkpoint checkpoint2) throws Exception {
     int basePort = config.port();
-    SocketAddress redirectedServerAddress = SocketAddress.inetSocketAddress(basePort + 1, testAddress.host());
+    SocketAddress redirectedServerAddress = inetSocketAddress(basePort + 1, testAddress.host());
     AtomicInteger redirects = new AtomicInteger();
     server.requestHandler(req -> {
       redirects.incrementAndGet();
@@ -3718,11 +4127,9 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     client = httpClientBuilder()
       .withRedirectHandler(resp -> {
         assertEquals(ctx, Vertx.currentContext());
-        Promise<RequestOptions> fut = Promise.promise();
-        vertx.setTimer(25, id -> {
-          fut.complete(new RequestOptions().setAbsoluteURI((resp.request().connection().isSsl() ? "https" : "http") + "://localhost:" + redirectedServerAddress.port() + "/custom"));
-        });
-        return fut.future();
+        return vertx
+          .timer(25)
+          .map(id -> new RequestOptions().setAbsoluteURI((resp.request().connection().isSsl() ? "https" : "http") + "://localhost:" + redirectedServerAddress.port() + "/custom"));
       })
       .build();
     ctx.runOnContext(v -> {
@@ -3761,6 +4168,30 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     MultiMap headers = HttpHeaders.headers().add(HttpHeaders.LOCATION.toString(), location);
     HttpMethod method = HttpMethod.GET;
     String baseURI = "https://" + config.host() + ":" + config.port();
+
+    class MockHttpConn implements HttpConnection {
+      public HttpVersion protocolVersion() { return config.version(); }
+      public HttpConnection goAway(long errorCode, int lastStreamId, Buffer debugData) { throw new UnsupportedOperationException(); }
+      public HttpConnection goAwayHandler(Handler<GoAway> handler) { throw new UnsupportedOperationException(); }
+      public HttpConnection shutdownHandler(Handler<Void> handler) { throw new UnsupportedOperationException(); }
+      public Future<Void> shutdown(Duration timeout) { throw new UnsupportedOperationException(); }
+      public HttpConnection closeHandler(Handler<Void> handler) { throw new UnsupportedOperationException(); }
+      public HttpSettings settings() { throw new UnsupportedOperationException(); }
+      public Future<Void> updateSettings(HttpSettings settings) { throw new UnsupportedOperationException(); }
+      public HttpSettings remoteSettings() { throw new UnsupportedOperationException(); }
+      public HttpConnection remoteSettingsHandler(Handler<HttpSettings> handler) { throw new UnsupportedOperationException(); }
+      public Future<Buffer> ping(Buffer data) { throw new UnsupportedOperationException(); }
+      public HttpConnection pingHandler(Handler<Buffer> handler) { throw new UnsupportedOperationException(); }
+      public HttpConnection exceptionHandler(Handler<Throwable> handler) { throw new UnsupportedOperationException(); }
+      public SocketAddress remoteAddress() { throw new UnsupportedOperationException(); }
+      public SocketAddress remoteAddress(boolean real) { throw new UnsupportedOperationException(); }
+      public SocketAddress localAddress() { throw new UnsupportedOperationException(); }
+      public SocketAddress localAddress(boolean real) { throw new UnsupportedOperationException(); }
+      public boolean isSsl() { return true; }
+      public SSLSession sslSession() { throw new UnsupportedOperationException(); }
+      public String indicatedServerName() { return ""; }
+    }
+
     class MockReq implements HttpClientRequest {
       public HttpClientRequest exceptionHandler(Handler<Throwable> handler) { throw new UnsupportedOperationException(); }
       public Future<Void> write(Buffer data) { throw new UnsupportedOperationException(); }
@@ -3771,6 +4202,7 @@ public abstract class HttpTest extends SimpleHttpTest2 {
       public HttpClientRequest setChunked(boolean chunked) { throw new UnsupportedOperationException(); }
       public boolean isChunked() { return false; }
       public HttpClientRequest authority(HostAndPort authority) { throw new UnsupportedOperationException(); }
+      public HostAndPort authority() { return HostAndPort.authority(DEFAULT_HTTP_HOST, DEFAULT_HTTP_PORT); }
       public HttpMethod getMethod() { return method; }
       public String absoluteURI() { return baseURI; }
       public HttpVersion version() { return HttpVersion.HTTP_1_1; }
@@ -3783,6 +4215,11 @@ public abstract class HttpTest extends SimpleHttpTest2 {
       public HttpClientRequest putHeader(CharSequence name, CharSequence value) { throw new UnsupportedOperationException(); }
       public HttpClientRequest putHeader(String name, Iterable<String> values) { throw new UnsupportedOperationException(); }
       public HttpClientRequest putHeader(CharSequence name, Iterable<CharSequence> values) { throw new UnsupportedOperationException(); }
+      public MultiMap trailers() { throw new UnsupportedOperationException(); }
+      public HttpClientRequest putTrailer(String name, String value) { throw new UnsupportedOperationException(); }
+      public HttpClientRequest putTrailer(CharSequence name, CharSequence value) { throw new UnsupportedOperationException(); }
+      public HttpClientRequest putTrailer(String name, Iterable<String> values) { throw new UnsupportedOperationException(); }
+      public HttpClientRequest putTrailer(CharSequence name, Iterable<CharSequence> values) { throw new UnsupportedOperationException(); }
       public Future<Void> write(String chunk) { throw new UnsupportedOperationException(); }
       public Future<Void> write(String chunk, String enc) { throw new UnsupportedOperationException(); }
       public HttpClientRequest traceOperation(String op) { throw new UnsupportedOperationException(); }
@@ -3790,6 +4227,8 @@ public abstract class HttpTest extends SimpleHttpTest2 {
       public HttpClientRequest continueHandler(@Nullable Handler<Void> handler) { throw new UnsupportedOperationException(); }
       public boolean isFollowRedirects() { throw new UnsupportedOperationException(); }
       public int getMaxRedirects() { throw new UnsupportedOperationException(); }
+      public int maxRedirectBufferSize() { throw new UnsupportedOperationException(); }
+      public HttpClientRequest maxRedirectBufferSize(int maxRedirectBufferSize) { throw new UnsupportedOperationException(); }
       public int numberOfRedirections() { throw new UnsupportedOperationException(); }
       public HttpClientRequest redirectHandler(@Nullable Function<HttpClientResponse, Future<HttpClientRequest>> handler) { throw new UnsupportedOperationException(); }
       public HttpClientRequest earlyHintsHandler(@Nullable Handler<MultiMap> handler) { throw new UnsupportedOperationException(); }
@@ -3805,7 +4244,7 @@ public abstract class HttpTest extends SimpleHttpTest2 {
       public Future<Void> reset(long code) { return Future.failedFuture(new UnsupportedOperationException()); }
       public Future<Void> reset(long code, Throwable cause) { return Future.failedFuture(new UnsupportedOperationException()); }
       public Future<Boolean> cancel() { return Future.failedFuture(new UnsupportedOperationException()); }
-      public HttpClientConnection connection() { throw new UnsupportedOperationException(); }
+      public HttpConnection connection() { return new MockHttpConn(); }
       public Future<Void> writeCustomFrame(int type, int flags, Buffer payload) { throw new UnsupportedOperationException(); }
       public boolean writeQueueFull() { throw new UnsupportedOperationException(); }
       public StreamPriority getStreamPriority() { return null; }
@@ -3837,7 +4276,7 @@ public abstract class HttpTest extends SimpleHttpTest2 {
       public Future<Void> end() { throw new UnsupportedOperationException(); }
     }
     MockResp resp = new MockResp();
-    Function<HttpClientResponse, Future<RequestOptions>> handler = (((CleanableHttpClient)client).unwrap()).redirectHandler();
+    Function<HttpClientResponse, Future<RequestOptions>> handler = HttpClientAgent.DEFAULT_REDIRECT_HANDLER;
     Future<RequestOptions> redirection = handler.apply(resp);
     if (expectedAbsoluteURI != null) {
       RequestOptions expectedOptions = new RequestOptions().setAbsoluteURI(location);
@@ -3894,9 +4333,556 @@ public abstract class HttpTest extends SimpleHttpTest2 {
   }
 
   @Test
-  public void testEventHandlersNotHoldingLock(Checkpoint checkpoint1, Checkpoint checkpoint2) throws Exception {
+  public void testFollowRedirectHandlerDefaultHeaderFilteringSameOrigin() throws Exception {
+    JsonObject result = testFollowRedirectHandlerHeaderFilteringSameOrigin(
+      config
+        .forClient(),
+      new RequestOptions()
+        .putHeader(HttpHeaders.AUTHORIZATION, "secret")
+        .putHeader(HttpHeaders.COOKIE, "secret")
+        .putHeader(HttpHeaders.PROXY_AUTHORIZATION, "secret")
+        .putHeader("test", "test")
+    );
+    assertEquals("secret", result.getString(HttpHeaders.AUTHORIZATION.toString()));
+    assertNull(result.getString(HttpHeaders.COOKIE.toString()));
+    assertEquals("secret", result.getString(HttpHeaders.PROXY_AUTHORIZATION.toString()));
+    assertEquals("test", result.getString("test"));
+  }
+
+  @Test
+  public void testFollowRedirectHandlerHeaderFilteringSameOrigin() throws Exception {
+    JsonObject result = testFollowRedirectHandlerHeaderFilteringSameOrigin(
+      config
+        .forClient()
+        .setSameOriginRedirectBlockedHeaders(Set.of("test")),
+      new RequestOptions()
+        .putHeader(HttpHeaders.AUTHORIZATION, "secret")
+        .putHeader(HttpHeaders.COOKIE, "secret")
+        .putHeader(HttpHeaders.PROXY_AUTHORIZATION, "secret")
+        .putHeader("test", "test")
+    );
+    assertEquals("secret", result.getString(HttpHeaders.AUTHORIZATION.toString()));
+    assertEquals("secret", result.getString(HttpHeaders.COOKIE.toString()));
+    assertEquals("secret", result.getString(HttpHeaders.PROXY_AUTHORIZATION.toString()));
+    assertNull(result.getString("test"));
+  }
+
+  private JsonObject testFollowRedirectHandlerHeaderFilteringSameOrigin(HttpClientConfigurator configurator, RequestOptions request) throws Exception {
+    String scheme = config.version() == HttpVersion.HTTP_1_1 ? "http" : "https";
+    request
+      .setHost("localhost")
+      .setPort(DEFAULT_HTTP_PORT);
+    client.close();
+    client = configurator
+      .configureSsl(options -> options.setHostnameVerificationAlgorithm(""))
+      .create(vertx);
+    return testFollowRedirectHandlerHeaderFiltering(
+      request,
+      scheme + "://localhost:" + DEFAULT_HTTP_PORT,
+      inetSocketAddress(DEFAULT_HTTP_PORT, DEFAULT_HTTP_HOST));
+  }
+
+  @WithDnsServer(records = { @DnsRecord(name = "host1.com"), @DnsRecord(name = "host2.com") })
+  @Test
+  public void testFollowRedirectHandlerDefaultHeaderFilteringDifferentHost() throws Exception {
+    JsonObject result = testFollowRedirectHandlerHeaderFilteringDifferentHost(
+      config
+        .forClient(),
+      new RequestOptions()
+        .putHeader(HttpHeaders.AUTHORIZATION, "secret")
+        .putHeader(HttpHeaders.COOKIE, "secret")
+        .putHeader(HttpHeaders.PROXY_AUTHORIZATION, "secret")
+        .putHeader("test", "test")
+    );
+    assertNull(result.getString(HttpHeaders.AUTHORIZATION.toString()));
+    assertNull(result.getString(HttpHeaders.COOKIE.toString()));
+    assertNull(result.getString(HttpHeaders.PROXY_AUTHORIZATION.toString()));
+    assertEquals("test", result.getString("test"));
+  }
+
+  @WithDnsServer(records = { @DnsRecord(name = "host1.com"), @DnsRecord(name = "host2.com") })
+  @Test
+  public void testFollowRedirectHandlerHeaderFilteringDifferentHost() throws Exception {
+    JsonObject result = testFollowRedirectHandlerHeaderFilteringDifferentHost(
+      config
+        .forClient()
+        .setCrossOriginRedirectBlockedHeaders(Set.of("test")),
+      new RequestOptions()
+        .putHeader(HttpHeaders.AUTHORIZATION, "secret")
+        .putHeader(HttpHeaders.COOKIE, "secret")
+        .putHeader(HttpHeaders.PROXY_AUTHORIZATION, "secret")
+        .putHeader("test", "test")
+    );
+    assertEquals("secret", result.getString(HttpHeaders.AUTHORIZATION.toString()));
+    assertEquals("secret", result.getString(HttpHeaders.COOKIE.toString()));
+    assertEquals("secret", result.getString(HttpHeaders.PROXY_AUTHORIZATION.toString()));
+    assertNull(result.getString("test"));
+  }
+
+  private JsonObject testFollowRedirectHandlerHeaderFilteringDifferentHost(HttpClientConfigurator configurator, RequestOptions request) throws Exception {
+    String scheme = config.version() == HttpVersion.HTTP_1_1 ? "http" : "https";
+    request
+      .setHost("host1.com")
+      .setPort(DEFAULT_HTTP_PORT);
+    client.close();
+    client = configurator
+      .configureSsl(options -> options.setHostnameVerificationAlgorithm(""))
+      .create(vertx);
+    return testFollowRedirectHandlerHeaderFiltering(
+      request,
+      scheme + "://host2.com:" + DEFAULT_HTTP_PORT,
+      inetSocketAddress(DEFAULT_HTTP_PORT, DEFAULT_HTTP_HOST));
+  }
+
+  @Test
+  public void testFollowRedirectHandlerHeaderFilteringDifferentPort() throws Exception {
+    String scheme = config.version() == HttpVersion.HTTP_1_1 ? "http" : "https";
+    RequestOptions request = new RequestOptions()
+      .setHost(DEFAULT_HTTP_HOST)
+      .setPort(DEFAULT_HTTP_PORT)
+      .putHeader(HttpHeaders.AUTHORIZATION, "secret")
+      .putHeader(HttpHeaders.COOKIE, "secret")
+      .putHeader(HttpHeaders.PROXY_AUTHORIZATION, "secret");
+    JsonObject body = testFollowRedirectHandlerHeaderFiltering(
+      request,
+      scheme + "://" + DEFAULT_HTTPS_HOST + ":" + (DEFAULT_HTTP_PORT + 1),
+      inetSocketAddress(DEFAULT_HTTP_PORT, DEFAULT_HTTP_HOST),
+      inetSocketAddress(DEFAULT_HTTP_PORT + 1, DEFAULT_HTTP_HOST));
+    assertNull(body.getString(HttpHeaders.AUTHORIZATION.toString()));
+    assertNull(body.getString(HttpHeaders.COOKIE.toString()));
+    assertNull(body.getString(HttpHeaders.PROXY_AUTHORIZATION.toString()));
+  }
+
+  @Test
+  public void testFollowRedirectHandlerHeaderFilteringDifferentScheme(Checkpoint checkpoint) throws Exception {
+
+    Assume.assumeTrue(config.version() == HttpVersion.HTTP_1_1);
+
+    Origin dst = new Origin("https", DEFAULT_HTTP_HOST, DEFAULT_HTTP_PORT);
+
+    // This proxy allows to test two consecutive to the same authority with both SSL and non SSL
+    NetServer proxy = vertx
+      .createNetServer()
+      .connectHandler(new Handler<NetSocket>() {
+        NetClient client = vertx.createNetClient();
+        int count = 0;
+        @Override
+        public void handle(NetSocket inbound) {
+          int val = count++;
+          switch (val) {
+            case 0:
+              proxy(inbound);
+              break;
+            case 1:
+              inbound
+                .upgradeToSsl(new ServerSSLOptions().setKeyCertOptions(Cert.SERVER_JKS.get()))
+                .peek(v -> {
+                  proxy(inbound);
+                })
+                .onComplete(checkpoint);
+              break;
+            default:
+              inbound.close();
+              break;
+          }
+        }
+        void proxy(NetSocket inbound) {
+          inbound.pause();
+          client.connect(DEFAULT_HTTP_PORT + 1, DEFAULT_HTTP_HOST)
+            .onComplete(ar -> {
+              if (ar.succeeded()) {
+                NetSocket outbound = ar.result();
+                inbound.handler(outbound::write);
+                inbound.endHandler(v -> outbound.end());
+                outbound.handler(inbound::write);
+                outbound.endHandler(v -> inbound.end());
+                inbound.resume();
+              } else {
+                inbound.close();
+              }
+            });
+        }
+      });
+    proxy.listen(DEFAULT_HTTP_PORT, DEFAULT_HTTP_HOST).await();
+
+    client.close();
+    client = config
+      .forClient()
+      .configureSsl(options -> {
+      options.setTrustAll(true);
+    }).create(vertx);
+
+    RequestOptions request = new RequestOptions()
+      .setHost(DEFAULT_HTTP_HOST)
+      .setPort(DEFAULT_HTTP_PORT)
+      .putHeader(HttpHeaders.AUTHORIZATION, "secret")
+      .putHeader(HttpHeaders.COOKIE, "secret")
+      .putHeader(HttpHeaders.PROXY_AUTHORIZATION, "secret");
+
+    JsonObject body = testFollowRedirectHandlerHeaderFiltering(request, dst.toASCII().toString(), inetSocketAddress(DEFAULT_HTTP_PORT + 1, DEFAULT_HTTP_HOST));
+    assertNull(body.getString(HttpHeaders.AUTHORIZATION.toString()));
+    assertNull(body.getString(HttpHeaders.COOKIE.toString()));
+    assertNull(body.getString(HttpHeaders.PROXY_AUTHORIZATION.toString()));
+  }
+
+  public JsonObject testFollowRedirectHandlerHeaderFiltering(RequestOptions request,
+                                                             String location,
+                                                             SocketAddress... bindings) throws Exception {
+
+    Handler<HttpServerRequest> requestHandler = new Handler<>() {
+      int count = 0;
+      @Override
+      public void handle(HttpServerRequest request) {
+        switch (count++) {
+          case 0:
+            request
+              .response()
+              .putHeader(HttpHeaders.LOCATION, location)
+              .setStatusCode(302)
+              .end();
+            break;
+          case 1:
+            MultiMap headers = request.headers();
+            JsonObject body = new JsonObject();
+            headers.forEach(body::put);
+            request.response().end(body.encode());
+            break;
+          default:
+            request.response().setStatusCode(500).end();
+            break;
+        }
+      }
+    };
+
+    for (SocketAddress binding : bindings) {
+      HttpServer server = createHttpServer()
+        .requestHandler(requestHandler);
+      server.listen(binding).await();
+    }
+
+    return client.request(request)
+      .compose(req -> req
+        .setFollowRedirects(true)
+        .send()
+        .expecting(HttpResponseExpectation.SC_OK)
+        .compose(HttpClientResponse::body).map(Buffer::toJsonObject))
+      .await();
+  }
+
+  @Test
+  public void testUseResponseAfterClose(Checkpoint checkpoint) throws Exception {
+    testAfterServerResponseClose(resp -> {
+      Buffer buff = Buffer.buffer();
+      resp.drainHandler(v -> {});
+      resp.exceptionHandler(v -> {});
+      resp.setChunked(false);
+      resp.setWriteQueueMaxSize(123);
+      resp.writeQueueFull();
+      resp.putHeader("foo", "bar");
+      resp.setChunked(true);
+      resp.write(buff);
+      resp.write("foo");
+      resp.write("foo", "UTF-8");
+      assertThat(resp.write(buff))
+        .isFailure()
+        .compose(err -> resp.write("foo"))
+        .isFailure()
+        .compose(err -> resp.write("foo", "UTF-8"))
+        .isFailure()
+        .compose(err -> resp.end())
+        .isFailure()
+        .verify(checkpoint);
+    });
+  }
+
+  @Test
+  public void testSendFileAfterServerResponseClose(Checkpoint checkpoint) throws Exception {
+    testAfterServerResponseClose(resp -> {
+      resp.sendFile("webroot/somefile.html");
+      checkpoint.succeed();
+    });
+  }
+
+  @Test
+  public void testSendFileAsyncAfterServerResponseClose(Checkpoint checkpoint) throws Exception {
+    testAfterServerResponseClose(resp -> {
+      assertThat(resp.sendFile("webroot/somefile.html"))
+        .isFailure()
+        .verify(checkpoint);
+    });
+  }
+
+  private void testAfterServerResponseClose(Handler<HttpServerResponse> test) throws Exception {
+    AtomicReference<HttpConnection> clientConn = new AtomicReference<>();
+    server.requestHandler(req -> {
+      HttpServerResponse resp = req.response();
+      resp.closeHandler(v1 -> {
+        test.handle(resp);
+      });
+      clientConn.get().close();
+    });
+    startServer(testAddress);
+    client = httpClientBuilder()
+      .withConnectHandler(clientConn::set)
+      .build();
+    Future<HttpClientRequest> request = client.request(requestOptions);
+    request.await();
+    assertThat(request)
+      .compose(HttpClientRequest::send)
+      .isFailure()
+      .await();
+  }
+
+  @Test
+  public void testCloseHandlerCalledOnceInvariantWhenConnectionEndsEventLoop(Checkpoint checkpoint) throws Exception {
+    testCloseHandlerCalledOnceInvariantWhenConnectionEnds(ThreadingModel.EVENT_LOOP, checkpoint);
+  }
+
+  @Test
+  public void testCloseHandlerCalledOnceInvariantWhenConnectionEndsWorker(Checkpoint checkpoint) throws Exception {
+    testCloseHandlerCalledOnceInvariantWhenConnectionEnds(ThreadingModel.WORKER, checkpoint);
+  }
+
+  private void testCloseHandlerCalledOnceInvariantWhenConnectionEnds(ThreadingModel threadingModel, Checkpoint checkpoint) throws Exception {
+    server.requestHandler(req -> {
+      Context ctx = Vertx.currentContext();
+      req.response().closeHandler(v -> {
+        assertOnContext(ctx);
+        checkpoint.succeed();
+      });
+      req.response().setChunked(true).write("some-data");
+    });
+    startServer(testAddress, ((VertxInternal) vertx).createContext(threadingModel));
+    client
+      .request(requestOptions)
+      .compose(req -> req
+        .send()
+        .peek(resp -> resp.handler(v -> {
+          resp.request().connection().close();
+        })))
+      .await();
+  }
+
+  @Test
+  public void testCloseHandlerCalledOnceInvariantWhenConnectionClosedAfterEnd(Checkpoint checkpoint) throws Exception {
+    AtomicInteger closeCount = new AtomicInteger();
+    AtomicInteger endCount = new AtomicInteger();
+    server.requestHandler(req -> {
+      req.response().closeHandler(v -> {
+        closeCount.incrementAndGet();
+      });
+      req.response().endHandler(v -> {
+        endCount.incrementAndGet();
+      });
+      req.connection().closeHandler(v -> {
+        assertEquals(1, closeCount.get());
+        assertEquals(1, endCount.get());
+        checkpoint.succeed();
+      });
+      req.response().end("some-data");
+    });
+    startServer(testAddress);
+    client
+      .request(requestOptions)
+      .compose(req -> req
+        .send()
+        .peek(resp -> resp.endHandler(v -> {
+          resp.request().connection().close();
+        })))
+      .await();
+  }
+
+  @Test
+  public void testCloseHandlerCalledOnceInvariantWhenResponseEndsBeforeRequest(Checkpoint checkpoint) throws Exception {
+    AtomicInteger closeCount = new AtomicInteger();
+    server.requestHandler(req -> {
+      req.response().closeHandler(v -> {
+        assertEquals(1, closeCount.incrementAndGet());
+        assertTrue(req.isEnded());
+        assertTrue(req.response().ended());
+        req.connection().close();
+      });
+      req.connection().closeHandler(v -> {
+        assertEquals(1, closeCount.get());
+        checkpoint.succeed();
+      });
+      req.response().end();
+    });
+    startServer(testAddress);
+    client.request(new RequestOptions(requestOptions).setMethod(HttpMethod.PUT))
+      .compose(req -> req.write("chunk")
+        .compose(v -> req.response())
+        .compose(HttpClientResponse::end)
+        .compose(v -> req.end()))
+      .await();
+  }
+
+  @Test
+  public void testCloseNeverOvertakesDataInvariantOnWorker(Checkpoint checkpoint, Checkpoint firstChunkReceived, Checkpoint connectionClosed) throws Exception {
+    List<String> events = Collections.synchronizedList(new ArrayList<>());
+    server.requestHandler(req -> {
+      req.connection().closeHandler(v -> connectionClosed.succeed());
+      req.handler(chunk -> {
+        events.add("data");
+        if (events.size() == 1) {
+          firstChunkReceived.succeed();
+          connectionClosed.await(Duration.ofSeconds(2));
+        }
+      });
+      req.endHandler(v -> events.add("end"));
+      req.response().closeHandler(v -> {
+        events.add("close");
+        vertx.setTimer(100, id -> {
+          assertEquals("data", events.get(0));
+          assertEquals(1, Collections.frequency(events, "close"));
+          assertEquals(events.size() - 1, events.indexOf("close"));
+          checkpoint.succeed();
+        });
+      });
+    });
+    startServer(testAddress, ((VertxInternal) vertx).createWorkerContext());
+    HttpClientRequest request = client.request(new RequestOptions(requestOptions).setMethod(HttpMethod.PUT)).await();
+    request.write("chunk-1").await();
+    firstChunkReceived.awaitSuccess();
+    request.end("chunk-2").await();
+    request.connection().close().await();
+  }
+
+  @Test
+  public void testExceptionHandlerInvariantWhenConnectionClosedBeforeEndEventLoop(Checkpoint checkpoint1, Checkpoint checkpoint2,
+                                                                                  Checkpoint checkpoint3, Checkpoint checkpoint4) throws Exception {
+    testExceptionHandlerInvariantWhenConnectionClosedBeforeEnd(ThreadingModel.EVENT_LOOP, checkpoint1, checkpoint2,
+      checkpoint3, checkpoint4);
+  }
+
+  @Test
+  public void testExceptionHandlerInvariantWhenConnectionClosedBeforeEndWorker(Checkpoint checkpoint1, Checkpoint checkpoint2,
+                                                                               Checkpoint checkpoint3, Checkpoint checkpoint4) throws Exception {
+    testExceptionHandlerInvariantWhenConnectionClosedBeforeEnd(ThreadingModel.WORKER, checkpoint1, checkpoint2,
+      checkpoint3, checkpoint4);
+  }
+
+  private void testExceptionHandlerInvariantWhenConnectionClosedBeforeEnd(ThreadingModel threadingModel,
+                                                                          Checkpoint checkpoint1,
+                                                                          Checkpoint checkpoint2,
+                                                                          Checkpoint checkpoint3,
+                                                                          Checkpoint checkpoint4) throws Exception {
+    AtomicInteger requestCount = new AtomicInteger();
+    server.requestHandler(req -> {
+      Context ctx = Vertx.currentContext();
+      HttpServerResponse resp = req.response();
+      AtomicInteger requestExceptionHandlerCount = new AtomicInteger();
+      req.exceptionHandler(err -> {
+        if (err instanceof HttpClosedException) {
+          assertOnContext(ctx);
+          assertEquals(1, requestExceptionHandlerCount.incrementAndGet());
+          checkpoint1.succeed();
+        }
+      });
+      AtomicInteger responseExceptionHandlerCount = new AtomicInteger();
+      resp.exceptionHandler(err -> {
+        if (err instanceof HttpClosedException) {
+          assertOnContext(ctx);
+          assertEquals(1, responseExceptionHandlerCount.incrementAndGet());
+          checkpoint2.succeed();
+        }
+      });
+      resp.endHandler(v -> {
+        Assert.fail();
+      });
+      resp.closeHandler(v -> {
+        assertOnContext(ctx);
+        checkpoint3.succeed();
+      });
+      AtomicInteger closeHandlerCount = new AtomicInteger();
+      req.connection().closeHandler(v -> {
+        assertEquals(1, closeHandlerCount.incrementAndGet());
+        checkpoint4.succeed();
+      });
+      requestCount.incrementAndGet();
+    });
+
+    startServer(testAddress, ((VertxInternal) vertx).createContext(threadingModel));
+
+    HttpClientRequest request = client.request(new RequestOptions(requestOptions).setMethod(PUT)).await();
+    request.writeHead().await();
+    assertWaitUntil(() -> requestCount.get() > 0);
+    HttpConnection connection = request.connection();
+    connection.close().await();
+  }
+
+  @Test
+  public void testExceptionHandlerInvariantNotCalledAfterCompletion(Checkpoint checkpoint) throws Exception {
+    server.requestHandler(req -> {
+      HttpServerResponse resp = req.response();
+      req.exceptionHandler(err -> Assert.fail(err.getMessage()));
+      resp.exceptionHandler(err -> {
+        Assert.fail(err.getMessage());
+      });
+      resp.end();
+    });
+    startServer(testAddress);
+    client
+      .request(requestOptions)
+      .compose(req -> req
+        .exceptionHandler(t -> {
+          Assert.fail("Should not be called");
+        })
+        .send()
+        .peek(resp -> {
+          resp.endHandler(v -> {
+            resp.request().connection().close();
+            vertx
+              .timer(100)
+              .onComplete(checkpoint);
+          });
+          resp.exceptionHandler(t -> {
+            Assert.fail("Should not be called");
+          });
+        }))
+      .await();
+  }
+
+  @Test
+  public void testExceptionHandlerInvariantWhenConnectionClosedDuringResponse(Checkpoint checkpoint) throws Exception {
+    AtomicInteger responseExceptions = new AtomicInteger();
+    server.requestHandler(req -> {
+      req.exceptionHandler(err -> Assert.fail(err.getMessage()));
+      req.response().exceptionHandler(err -> {
+        assertTrue(err instanceof HttpClosedException);
+        assertEquals(1, responseExceptions.incrementAndGet());
+        vertx.timer(100).onComplete(checkpoint);
+      });
+      req.endHandler(v -> req.response().setChunked(true).write("chunk"));
+    });
+    startServer(testAddress);
+    client
+      .request(requestOptions)
+      .compose(req -> req
+        .send()
+        .peek(resp -> resp.handler(chunk -> {
+          resp.request().connection().close();
+        })))
+      .await();
+  }
+
+  @Test
+  public void testCallbacksNotHoldingLockInvariant(Checkpoint checkpoint1, Checkpoint checkpoint2) throws Exception {
     server.requestHandler(req -> {
       HttpConnection conn = req.connection();
+      HttpServerResponse response = req.response();
+      response.headersEndHandler(v -> {
+        assertFalse(Thread.holdsLock(conn));
+      });
+      response.bodyEndHandler(v -> {
+        assertFalse(Thread.holdsLock(conn));
+      });
+      response.endHandler(v -> {
+        assertFalse(Thread.holdsLock(conn));
+      });
+      response.closeHandler(v -> {
+        assertFalse(Thread.holdsLock(conn));
+      });
       switch (req.path()) {
         case "/0":
           req.handler(chunk -> {
@@ -3934,53 +4920,58 @@ public abstract class HttpTest extends SimpleHttpTest2 {
       }
     });
     startServer(testAddress);
+    List<Future<?>> futures = new ArrayList<>();
     for (int i = 0;i < 2;i++) {
       Buffer body = Buffer.buffer(randomAlphaString(256));
-      client.request(new RequestOptions(requestOptions).setMethod(HttpMethod.POST).setURI("/" + i))
-        .onComplete(TestUtils.onSuccess(req -> req.send(body).onComplete(TestUtils.onSuccess(resp -> {
-          assertEquals(200, resp.statusCode());
-          HttpConnection conn = resp.request().connection();
-          switch (resp.request().path()) {
-            case "/0":
-              resp.handler(chunk -> {
-                assertFalse(Thread.holdsLock(conn));
-              });
-              resp.endHandler(v -> {
-                assertFalse(Thread.holdsLock(conn));
-                checkpoint1.succeed();
-              });
-              break;
-            case "/1":
-              AtomicBoolean paused = new AtomicBoolean();
-              resp.pause();
-              paused.set(true);
-              vertx.runOnContext(v -> {
-                paused.set(false);
-                resp.resume();
-              });
-              resp.handler(chunk -> {
-                assertFalse(Thread.holdsLock(conn));
-                assertFalse(paused.get());
-                paused.set(true);
+      futures.add(client
+        .request(new RequestOptions(requestOptions).setMethod(HttpMethod.POST).setURI("/" + i))
+        .compose(req -> req
+          .send(body)
+          .expecting(HttpResponseExpectation.SC_OK)
+          .peek(resp -> {
+            HttpConnection conn = resp.request().connection();
+            switch (resp.request().path()) {
+              case "/0":
+                resp.handler(chunk -> {
+                  assertFalse(Thread.holdsLock(conn));
+                });
+                resp.endHandler(v -> {
+                  assertFalse(Thread.holdsLock(conn));
+                  checkpoint1.succeed();
+                });
+                break;
+              case "/1":
+                AtomicBoolean paused = new AtomicBoolean();
                 resp.pause();
+                paused.set(true);
                 vertx.runOnContext(v -> {
                   paused.set(false);
                   resp.resume();
                 });
-              });
-              resp.endHandler(v -> {
-                assertFalse(Thread.holdsLock(conn));
-                assertFalse(paused.get());
-                checkpoint2.succeed();
-              });
-              break;
-          }
-        }))));
+                resp.handler(chunk -> {
+                  assertFalse(Thread.holdsLock(conn));
+                  assertFalse(paused.get());
+                  paused.set(true);
+                  resp.pause();
+                  vertx.runOnContext(v -> {
+                    paused.set(false);
+                    resp.resume();
+                  });
+                });
+                resp.endHandler(v -> {
+                  assertFalse(Thread.holdsLock(conn));
+                  assertFalse(paused.get());
+                  checkpoint2.succeed();
+                });
+                break;
+            }
+          })));
     }
+    Future.all(futures).await();
   }
 
   @Test
-  public void testEventHandlersNotHoldingLockOnClose(Checkpoint checkpoint) throws Exception {
+  public void testCallbacksNotHoldingLockInvariantOnClose(Checkpoint checkpoint) throws Exception {
     CountDownLatch latch = checkpoint.asLatch(7);
     server.requestHandler(req -> {
       HttpConnection conn = req.connection();
@@ -4004,135 +4995,34 @@ public abstract class HttpTest extends SimpleHttpTest2 {
       resp.setChunked(true).write("hello");
     });
     startServer(testAddress);
-    client.request(new RequestOptions(requestOptions).setMethod(HttpMethod.PUT))
-      .onComplete(TestUtils.onSuccess(req -> {
-        req.response().onComplete(TestUtils.onSuccess(resp -> {
-          assertEquals(200, resp.statusCode());
-          HttpConnection conn = resp.request().connection();
-          resp.exceptionHandler(atMostOnce(err -> {
-            assertFalse(Thread.holdsLock(conn));
-            latch.countDown();
-          }));
-          conn.closeHandler(v -> {
-            assertFalse(Thread.holdsLock(conn));
-            latch.countDown();
-          });
-          conn.close();
-        }));
+    client
+      .request(new RequestOptions(requestOptions).setMethod(HttpMethod.PUT))
+      .compose(req -> {
         req.exceptionHandler(atMostOnce(err -> {
           assertFalse(Thread.holdsLock(req.connection()));
           latch.countDown();
         }));
-        req.setChunked(true).writeHead();
-      }));
-  }
-
-  @Test
-  public void testCloseHandlerWhenConnectionEnds(Checkpoint checkpoint) throws Exception {
-    server.requestHandler(req -> {
-      req.response().closeHandler(v -> {
-        checkpoint.succeed();
-      });
-      req.response().setChunked(true).write("some-data");
-    });
-    startServer(testAddress);
-    client.request(requestOptions)
-      .onComplete(TestUtils.onSuccess(req -> {
-        req.send().onComplete(TestUtils.onSuccess(resp -> {
-          resp.handler(v -> {
-            resp.request().connection().close();
-          });
-        }));
-      }));
-  }
-
-  @Test
-  public void testUseResponseAfterClose(Checkpoint checkpoint) throws Exception {
-    testAfterServerResponseClose(resp -> {
-      Buffer buff = Buffer.buffer();
-      resp.drainHandler(v -> {});
-      resp.exceptionHandler(v -> {});
-      resp.setChunked(false);
-      resp.setWriteQueueMaxSize(123);
-      resp.writeQueueFull();
-      resp.putHeader("foo", "bar");
-      resp.setChunked(true);
-      resp.write(buff);
-      resp.write("foo");
-      resp.write("foo", "UTF-8");
-      resp.write(buff).onComplete(TestUtils.onFailure(err1 -> {
-        resp.write("foo").onComplete(TestUtils.onFailure( err2 -> {
-          resp.write("foo", "UTF-8").onComplete(TestUtils.onFailure(err3 -> {
-            resp.end().onComplete(TestUtils.onFailure(err4 -> {
-              checkpoint.succeed();
+        return req
+          .setChunked(true)
+          .writeHead()
+          .compose(v -> req.response())
+          .expecting(HttpResponseExpectation.SC_OK)
+          .compose(resp -> {
+            HttpConnection conn = resp.request().connection();
+            resp.exceptionHandler(atMostOnce(err -> {
+              assertFalse(Thread.holdsLock(conn));
+              latch.countDown();
             }));
-          }));
-        }));
-      }));
-    });
-  }
-
-  @Test
-  public void testSendFileAfterServerResponseClose(Checkpoint checkpoint) throws Exception {
-    testAfterServerResponseClose(resp -> {
-      resp.sendFile("webroot/somefile.html");
-      checkpoint.succeed();
-    });
-  }
-
-  @Test
-  public void testSendFileAsyncAfterServerResponseClose(Checkpoint checkpoint) throws Exception {
-    testAfterServerResponseClose(resp -> {
-      resp.sendFile("webroot/somefile.html").onComplete(TestUtils.onFailure(err -> {
-        checkpoint.succeed();
-      }));
-    });
-  }
-
-  private void testAfterServerResponseClose(Handler<HttpServerResponse> test) throws Exception {
-    AtomicReference<HttpConnection> clientConn = new AtomicReference<>();
-    server.requestHandler(req -> {
-      HttpServerResponse resp = req.response();
-      resp.closeHandler(v1 -> {
-        test.handle(resp);
-      });
-      clientConn.get().close();
-    });
-    startServer(testAddress);
-    client = httpClientBuilder()
-      .withConnectHandler(clientConn::set)
-      .build();
-    Future<HttpClientRequest> request = client.request(requestOptions);
-    request.await();
-    request.compose(HttpClientRequest::send).onComplete(TestUtils.onFailure(err -> {
-    }));
-  }
-
-  protected void testCloseHandlerNotCalledWhenConnectionClosedAfterEnd(Checkpoint checkpoint, int expected) throws Exception {
-    AtomicInteger closeCount = new AtomicInteger();
-    AtomicInteger endCount = new AtomicInteger();
-    server.requestHandler(req -> {
-      req.response().closeHandler(v -> {
-        closeCount.incrementAndGet();
-      });
-      req.response().endHandler(v -> {
-        endCount.incrementAndGet();
-      });
-      req.connection().closeHandler(v -> {
-        assertEquals(expected, closeCount.get());
-        assertEquals(1, endCount.get());
-        checkpoint.succeed();
-      });
-      req.response().end("some-data");
-    });
-    startServer(testAddress);
-    client.request(requestOptions).onComplete(TestUtils.onSuccess(req -> {
-      req.send().onComplete(TestUtils.onSuccess(resp -> {
-        resp.endHandler(v -> {
-          resp.request().connection().close();
-        });
-      }));
-    }));
+            conn.closeHandler(v -> {
+              assertFalse(Thread.holdsLock(conn));
+              latch.countDown();
+            });
+            return conn
+              .close()
+              .map(resp);
+          });
+      })
+      .await();
   }
 
   @Test
@@ -4257,24 +5147,18 @@ public abstract class HttpTest extends SimpleHttpTest2 {
   }
 
   @Test
-  public void testClientSynchronousConnectFailures(Checkpoint checkpoint) {
+  public void testClientSynchronousConnectFailures() {
     System.setProperty("vertx.disableDnsResolver", "true");
     Vertx vertx = Vertx.vertx(new VertxOptions().setAddressResolverOptions(new AddressResolverOptions().setQueryTimeout(100)));
     try {
       int poolSize = 2;
       client = createHttpClient(new HttpClientOptions(), new PoolOptions().setHttp1MaxSize(poolSize));
-      AtomicInteger failures = new AtomicInteger();
+      List<Future<?>> failures = new ArrayList<>();
       for (int i = 0; i < (poolSize + 1); i++) {
-        AtomicBoolean f = new AtomicBoolean();
-        client.request(new RequestOptions().setAbsoluteURI("http://invalid-host-name.foo.bar"))
-          .onComplete(TestUtils.onFailure(req -> {
-            if (f.compareAndSet(false, true)) {
-              if (failures.incrementAndGet() == poolSize + 1) {
-                checkpoint.succeed();
-              }
-            }
-          }));
+        failures.add(assertThat(client.request(new RequestOptions().setAbsoluteURI("http://invalid-host-name.foo.bar")))
+          .isFailure());
       }
+      Future.all(failures).await();
     } finally {
       vertx.close();
       System.setProperty("vertx.disableDnsResolver", "false");
@@ -4321,22 +5205,25 @@ public abstract class HttpTest extends SimpleHttpTest2 {
       checkpoint.succeed();
     });
     startServer(testAddress);
-    client.request(requestOptions).onComplete(TestUtils.onSuccess(req -> {
-      List<BiConsumer<String, String>> list = Arrays.asList(
-        req::putHeader,
-        req.headers()::set,
-        req.headers()::add
-      );
-      list.forEach(cs -> {
-        try {
-          req.putHeader("header-name: header-value\r\nanother-header", "another-value");
-          Assert.fail();
-        } catch (IllegalArgumentException e) {
-        }
-      });
-      assertEquals(0, req.headers().size());
-      req.end();
-    }));
+    client
+      .request(requestOptions)
+      .peek(req -> {
+        List<BiConsumer<String, String>> list = Arrays.asList(
+          req::putHeader,
+          req.headers()::set,
+          req.headers()::add
+        );
+        list.forEach(cs -> {
+          try {
+            req.putHeader("header-name: header-value\r\nanother-header", "another-value");
+            Assert.fail();
+          } catch (IllegalArgumentException e) {
+          }
+        });
+        assertEquals(0, req.headers().size());
+      })
+      .compose(HttpClientRequest::end)
+      .await();
   }
 
   @Test
@@ -4379,20 +5266,23 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     });
     startServer(testAddress);
     client = config.forClient().setIdleTimeout(Duration.ofSeconds(1)).setKeepAliveTimeout(Duration.ofSeconds(10)).create(vertx, new PoolOptions().setHttp1MaxSize(1));
-    client.request(requestOptions).onComplete(TestUtils.onSuccess(req -> {
-      req.send().onComplete(TestUtils.onSuccess(resp -> {
-        resp.endHandler(v1 -> {
-          AtomicBoolean closed = new AtomicBoolean();
-          resp.request().connection().closeHandler(v2 -> {
-            closed.set(true);
+    client
+      .request(requestOptions)
+      .compose(req -> req
+        .send()
+        .peek(resp -> {
+          resp.endHandler(v1 -> {
+            AtomicBoolean closed = new AtomicBoolean();
+            resp.request().connection().closeHandler(v2 -> {
+              closed.set(true);
+            });
+            vertx.setTimer(2000, id -> {
+              assertFalse(closed.get());
+              checkpoint.succeed();
+            });
           });
-          vertx.setTimer(2000, id -> {
-            assertFalse(closed.get());
-            checkpoint.succeed();
-          });
-        });
-      }));
-    }));
+        }))
+      .await();
   }
 
   @Test
@@ -4406,38 +5296,42 @@ public abstract class HttpTest extends SimpleHttpTest2 {
 
   protected void testKeepAliveTimeout(Checkpoint checkpoint, HttpClientConfigurator options, PoolOptions poolOptions, int numReqs) throws Exception {
     startServer(testAddress);
-    client = options.create(vertx, poolOptions.setCleanerPeriod(1));
+    client = options.create(vertx, poolOptions.setRefreshPeriod(Duration.ofMillis(1)));
     AtomicInteger respCount = new AtomicInteger();
+    List<Future<?>> futures = new ArrayList<>();
     for (int i = 0;i < numReqs;i++) {
       int current = 1 + i;
-      client.request(requestOptions)
-        .compose(HttpClientRequest::send)
-        .onComplete(TestUtils.onSuccess(resp -> {
-          respCount.incrementAndGet();
-          if (current == numReqs) {
-            long now = System.currentTimeMillis();
-            resp.request().connection().closeHandler(v -> {
-              long timeout = System.currentTimeMillis() - now;
-              int delta = 500;
-              int low = 3000 - delta;
-              int high = 3000 + delta;
-              assertTrue("Expected actual close timeout " + timeout + " to be > " + low, low < timeout);
-              assertTrue("Expected actual close timeout " + timeout + " + to be < " + high, timeout < high);
-              checkpoint.succeed();
-            });
-          }
-        }));
+      futures.add(client
+        .request(requestOptions)
+        .compose(req -> req
+          .send()
+          .peek(resp -> {
+            respCount.incrementAndGet();
+            if (current == numReqs) {
+              long now = System.currentTimeMillis();
+              resp.request().connection().closeHandler(v -> {
+                long timeout = System.currentTimeMillis() - now;
+                int delta = 500;
+                int low = 3000 - delta;
+                int high = 3000 + delta;
+                assertTrue("Expected actual close timeout " + timeout + " to be > " + low, low < timeout);
+                assertTrue("Expected actual close timeout " + timeout + " + to be < " + high, timeout < high);
+                checkpoint.succeed();
+              });
+            }
+          })));
     }
+    Future.all(futures).await();
   }
 
   @Test
   public void testPoolNotExpiring1(Checkpoint checkpoint) throws Exception {
-    testPoolNotExpiring(checkpoint, config.forClient().setKeepAliveTimeout(Duration.ofSeconds(100)), new PoolOptions().setCleanerPeriod(0));
+    testPoolNotExpiring(checkpoint, config.forClient().setKeepAliveTimeout(Duration.ofSeconds(100)), new PoolOptions());
   }
 
   @Test
   public void testPoolNotExpiring2(Checkpoint checkpoint) throws Exception {
-    testPoolNotExpiring(checkpoint, config.forClient().setKeepAliveTimeout(Duration.ofSeconds(0)), new PoolOptions().setCleanerPeriod(10));
+    testPoolNotExpiring(checkpoint, config.forClient().setKeepAliveTimeout(Duration.ofSeconds(0)), new PoolOptions().setRefreshPeriod(Duration.ofMillis(10)));
   }
 
   private void testPoolNotExpiring(Checkpoint checkpoint, HttpClientConfigurator options, PoolOptions poolOptions) throws Exception {
@@ -4451,22 +5345,26 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     });
     startServer(testAddress);
     client = options.create(vertx, poolOptions);
-    client.request(requestOptions)
-      .onComplete(TestUtils.onSuccess(req -> req.send().onComplete(TestUtils.onSuccess(resp -> {
-        resp.endHandler(v1 -> {
-          resp.request().connection().closeHandler(v2 -> {
-            long time = System.currentTimeMillis() - now.get();
-            assertTrue("Was expecting " + time + " to be > 2000", time >= 2000);
-            checkpoint.succeed();
+    client
+      .request(requestOptions)
+      .compose(req -> req
+        .send()
+        .peek(resp -> {
+          resp.endHandler(v1 -> {
+            resp.request().connection().closeHandler(v2 -> {
+              long time = System.currentTimeMillis() - now.get();
+              assertTrue("Was expecting " + time + " to be > 2000", time >= 2000);
+              checkpoint.succeed();
+            });
           });
-        });
-      }))));
+        }))
+      .await();
   }
 
   @Test
   public void testMaxLifetime(Checkpoint checkpoint) throws Exception {
 
-    int poolCleanerPeriod = 100;
+    int poolRefreshPeriod = 100;
     int maxLifetime = 3000;
     server
       .connectionHandler(conn -> {
@@ -4474,9 +5372,9 @@ public abstract class HttpTest extends SimpleHttpTest2 {
         conn.closeHandler(v -> {
           long lifetime = System.currentTimeMillis() - now;
           int delta = 500;
-          int lowerBound = maxLifetime - poolCleanerPeriod - delta;
+          int lowerBound = maxLifetime - poolRefreshPeriod - delta;
           assertTrue("Was expecting connection to be closed in more than " + lowerBound + ": " + lifetime, lifetime >= lowerBound);
-          int upperBound = maxLifetime + poolCleanerPeriod + delta;
+          int upperBound = maxLifetime + poolRefreshPeriod + delta;
           assertTrue("Was expecting connection to be closed in less than " + upperBound + ": " + lifetime, lifetime <= upperBound);
           checkpoint.succeed();
         });
@@ -4487,7 +5385,7 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     startServer(testAddress);
 
     PoolOptions poolOptions = new PoolOptions()
-      .setCleanerPeriod(poolCleanerPeriod)
+      .setRefreshPeriod(Duration.ofMillis(poolRefreshPeriod))
       .setMaxLifetime(maxLifetime)
       .setMaxLifetimeUnit(TimeUnit.MILLISECONDS);
     client = createHttpClient(poolOptions);
@@ -4500,13 +5398,12 @@ public abstract class HttpTest extends SimpleHttpTest2 {
       .await();
   }
 
-
   @Test
-  public void testHttpConnect(Checkpoint checkpoint) {
-    testHttpConnect(checkpoint, new RequestOptions(requestOptions).setMethod(HttpMethod.CONNECT), 200);
+  public void testHttpConnect(Checkpoint checkpoint1, Checkpoint checkpoint2) {
+    testHttpConnect(checkpoint1, checkpoint2, new RequestOptions(requestOptions).setMethod(HttpMethod.CONNECT), 200);
   }
 
-  protected void testHttpConnect(Checkpoint checkpoint, RequestOptions options, int sc) {
+  protected void testHttpConnect(Checkpoint checkpoint1, Checkpoint checkpoint2, RequestOptions options, int sc) {
     Buffer buffer = TestUtils.randomBuffer(128);
     Buffer received = Buffer.buffer();
     CompletableFuture<Void> closeSocket = new CompletableFuture<>();
@@ -4521,23 +5418,29 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     NetClient netClient = vertx.createNetClient(new NetClientOptions());
 
     server.requestHandler(req -> {
-      netClient.connect(netServer.actualPort(), "localhost").onComplete(TestUtils.onSuccess(dst -> {
-
-        req.response().setStatusCode(sc);
-        req.response().setStatusMessage("Connection established");
-
-        // Now create a NetSocket
-        req.toNetSocket().onComplete(TestUtils.onSuccess(src -> {
-          // Create pumps which echo stuff
-          src.pipeTo(dst);
-          dst.pipeTo(src);
-        }));
-      }));
+      netClient
+        .connect(netServer.actualPort(), "localhost")
+        .compose(dst -> {
+          req.response().setStatusCode(sc);
+          req.response().setStatusMessage("Connection established");
+          // Now create a NetSocket
+          return req
+            .toNetSocket()
+            .peek(src -> {
+              // Create pumps which echo stuff
+              src.pipeTo(dst);
+              dst.pipeTo(src);
+            });
+        })
+        .onComplete(checkpoint1);
     });
-    server.listen(testAddress).onComplete(TestUtils.onSuccess(s -> {
-      client.request(options).onComplete(TestUtils.onSuccess(req -> {
-        req
-          .connect().onComplete(TestUtils.onSuccess(resp -> {
+    server
+      .listen(testAddress)
+      .compose(s -> client
+        .request(options)
+        .compose(req -> req
+          .connect()
+          .compose(resp -> {
             assertEquals(sc, resp.statusCode());
             NetSocket socket = resp.netSocket();
             socket.handler(buff -> {
@@ -4548,17 +5451,18 @@ public abstract class HttpTest extends SimpleHttpTest2 {
             });
             socket.closeHandler(v -> {
               assertEquals(ByteBufUtil.hexDump(buffer.getBytes()), ByteBufUtil.hexDump(received.getBytes()));
-              checkpoint.succeed();
+              checkpoint2.succeed();
             });
-            socket.write(buffer);
-          }));
-      }));
-    }));
+            return socket
+              .write(buffer)
+              .map(resp);
+          })))
+      .await();
   }
 
   @Test
-  public void testNetSocketConnectSuccessClientInitiatesCloseImmediately(Checkpoint checkpoint1, Checkpoint checkpoint2) throws Exception {
-    testNetSocketConnectSuccess(so -> {
+  public void testNetSocketConnectSuccessClientInitiatesCloseImmediately(Checkpoint checkpoint1, Checkpoint checkpoint2, Checkpoint checkpoint3) throws Exception {
+    testNetSocketConnectSuccess(checkpoint3, so -> {
       Buffer received = Buffer.buffer();
       so.handler(received::appendBuffer);
       so.endHandler(v -> {
@@ -4578,8 +5482,8 @@ public abstract class HttpTest extends SimpleHttpTest2 {
   }
 
   @Test
-  public void testNetSocketConnectSuccessServerInitiatesCloseImmediately(Checkpoint checkpoint1, Checkpoint checkpoint2) throws Exception {
-    testNetSocketConnectSuccess(so -> {
+  public void testNetSocketConnectSuccessServerInitiatesCloseImmediately(Checkpoint checkpoint1, Checkpoint checkpoint2, Checkpoint checkpoint3) throws Exception {
+    testNetSocketConnectSuccess(checkpoint3, so -> {
       Buffer received = Buffer.buffer();
       so.handler(received::appendBuffer);
       so.endHandler(v -> {
@@ -4599,8 +5503,8 @@ public abstract class HttpTest extends SimpleHttpTest2 {
   }
 
   @Test
-  public void testNetSocketConnectSuccessServerInitiatesCloseOnReply(Checkpoint checkpoint1, Checkpoint checkpoint2) throws Exception {
-    testNetSocketConnectSuccess(so -> {
+  public void testNetSocketConnectSuccessServerInitiatesCloseOnReply(Checkpoint checkpoint1, Checkpoint checkpoint2, Checkpoint checkpoint3) throws Exception {
+    testNetSocketConnectSuccess(checkpoint3, so -> {
       Buffer received = Buffer.buffer();
       so.handler(received::appendBuffer);
       so.endHandler(v -> {
@@ -4622,8 +5526,8 @@ public abstract class HttpTest extends SimpleHttpTest2 {
   }
 
   @Test
-  public void testNetSocketConnectSuccessClientInitiatesCloseOnReply(Checkpoint checkpoint1, Checkpoint checkpoint2) throws Exception {
-    testNetSocketConnectSuccess(so -> {
+  public void testNetSocketConnectSuccessClientInitiatesCloseOnReply(Checkpoint checkpoint1, Checkpoint checkpoint2, Checkpoint checkpoint3) throws Exception {
+    testNetSocketConnectSuccess(checkpoint3, so -> {
       so.handler(buff -> {
         if (buff.toString().equals("ping")) {
           so.end(Buffer.buffer("pong"));
@@ -4644,16 +5548,23 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     });
   }
 
-  private void testNetSocketConnectSuccess(Handler<NetSocket> clientHandler, Handler<NetSocket> serverHandler) throws Exception {
+  private void testNetSocketConnectSuccess(Checkpoint checkpoint, Handler<NetSocket> clientHandler, Handler<NetSocket> serverHandler) throws Exception {
     server.requestHandler(req -> {
       req.response().setStatusCode(101);
-      req.toNetSocket().onComplete(TestUtils.onSuccess(serverHandler::handle));
+      req
+        .toNetSocket()
+        .peek(serverHandler)
+        .onComplete(checkpoint);
     });
     startServer(testAddress);
-    client.request(new RequestOptions(requestOptions).setMethod(HttpMethod.CONNECT))
-      .onComplete(TestUtils.onSuccess(req -> {
-      req.connect().onComplete(TestUtils.onSuccess(resp -> clientHandler.handle(resp.netSocket())));
-    }));
+    client
+      .request(new RequestOptions(requestOptions).setMethod(HttpMethod.CONNECT))
+      .compose(req -> req
+        .connect()
+        .peek(resp -> {
+          clientHandler.handle(resp.netSocket());
+        }))
+      .await();
   }
 
   @Test
@@ -4687,68 +5598,78 @@ public abstract class HttpTest extends SimpleHttpTest2 {
   }
 
   @Test
-  public void testAccessNetSocketPendingResponseDataPaused(Checkpoint checkpoint) throws Exception {
-    testAccessNetSocketPendingResponseData(checkpoint, true);
+  public void testAccessNetSocketPendingResponseDataPaused(Checkpoint checkpoint1, Checkpoint checkpoint2) throws Exception {
+    testAccessNetSocketPendingResponseData(checkpoint1, checkpoint2, true);
   }
 
   @Test
-  public void testAccessNetSocketPendingResponseDataNotPaused(Checkpoint checkpoint) throws Exception {
-    testAccessNetSocketPendingResponseData(checkpoint, false);
+  public void testAccessNetSocketPendingResponseDataNotPaused(Checkpoint checkpoint1, Checkpoint checkpoint2) throws Exception {
+    testAccessNetSocketPendingResponseData(checkpoint1, checkpoint2, false);
   }
 
-  private void testAccessNetSocketPendingResponseData(Checkpoint checkpoint, boolean pause) throws Exception {
+  private void testAccessNetSocketPendingResponseData(Checkpoint checkpoint1, Checkpoint checkpoint2, boolean pause) throws Exception {
     server.requestHandler(req -> {
-      req.toNetSocket().onComplete(TestUtils.onSuccess(so -> {
-        so.write("hello");
-      }));
+      req
+        .toNetSocket()
+        .compose(so -> so.write("hello"))
+        .onComplete(checkpoint1);
     });
     startServer(testAddress);
     client = createHttpClient();
-    client.request(new RequestOptions(requestOptions).setMethod(HttpMethod.CONNECT)).onComplete(TestUtils.onSuccess(req -> {
-      req.connect().onComplete(TestUtils.onSuccess(so -> {
-        assertNotNull(so);
-        so.handler(buff -> {
-          // With HTTP/1.1 the buffer is received immediately but delivered asynchronously
-          assertEquals("hello", buff.toString());
-          checkpoint.succeed();
-        });
-        if (pause) {
-          so.pause();
-          vertx.setTimer(100, id -> {
-            so.resume();
+    client
+      .request(new RequestOptions(requestOptions).setMethod(HttpMethod.CONNECT))
+      .compose(req -> req
+        .connect()
+        .peek(so -> {
+          assertNotNull(so);
+          so.handler(buff -> {
+            // With HTTP/1.1 the buffer is received immediately but delivered asynchronously
+            assertEquals("hello", buff.toString());
+            checkpoint2.succeed();
           });
-        }
-      }));
-    }));
+          if (pause) {
+            so.pause();
+            vertx.setTimer(100, id -> {
+              so.resume();
+            });
+          }
+        }))
+      .await();
   }
 
   @Test
   public void testServerNetSocketCloseWithHandler(Checkpoint checkpoint1, Checkpoint checkpoint2) throws Exception {
     server.requestHandler(req -> {
-      req.toNetSocket().onComplete(TestUtils.onSuccess(so -> {
-        so.close().onComplete(checkpoint1);
-      }));
+      assertThat(req.toNetSocket())
+        .compose(NetSocket::close)
+        .verify(checkpoint1);
     });
     startServer(testAddress);
     client = createHttpClient();
-    client.request(new RequestOptions(requestOptions).setMethod(HttpMethod.CONNECT)).onComplete(TestUtils.onSuccess(req -> {
-      req.connect().onComplete(TestUtils.onSuccess(resp -> {
-        NetSocket so = resp.netSocket();
-        so.closeHandler(v -> {
-          checkpoint2.succeed();
-        });
-      }));
-    }));
+    client
+      .request(new RequestOptions(requestOptions).setMethod(HttpMethod.CONNECT))
+      .compose(req -> req
+        .connect()
+        .peek(resp -> {
+          NetSocket so = resp.netSocket();
+          so.closeHandler(v -> {
+            checkpoint2.succeed();
+          });
+        }))
+      .await();
   }
 
   @Test
-  public void testClientNetSocketCloseWithHandler(Checkpoint checkpoint) throws Exception {
+  public void testClientNetSocketCloseWithHandler(Checkpoint checkpoint1, Checkpoint checkpoint2) throws Exception {
     server.requestHandler(req -> {
-      req.toNetSocket().onComplete(TestUtils.onSuccess(so -> {
-        so.closeHandler(v -> {
-          checkpoint.succeed();
-        });
-      }));
+      req
+        .toNetSocket()
+        .peek(so -> {
+          so.closeHandler(v -> {
+            checkpoint1.succeed();
+          });
+        })
+        .onComplete(checkpoint2);
     });
     startServer(testAddress);
     RequestOptions opts = new RequestOptions(requestOptions).setMethod(CONNECT);
@@ -4764,9 +5685,9 @@ public abstract class HttpTest extends SimpleHttpTest2 {
   public void testHttpInvalidConnectResponseEnded(Checkpoint checkpoint) throws Exception {
     server.requestHandler(req -> {
       req.response().end();
-      req.toNetSocket().onComplete(TestUtils.onFailure(err -> {
-        checkpoint.succeed();
-      }));
+      assertThat(req.toNetSocket())
+        .isFailure()
+        .verify(checkpoint);
     });
     startServer(testAddress);
     client.request(new RequestOptions(requestOptions).setMethod(HttpMethod.CONNECT))
@@ -4780,9 +5701,9 @@ public abstract class HttpTest extends SimpleHttpTest2 {
   public void testHttpInvalidConnectResponseChunked(Checkpoint checkpoint) throws Exception {
     server.requestHandler(req -> {
       req.response().setChunked(true).write("some-chunk");
-      req.toNetSocket().onComplete(TestUtils.onFailure(err -> {
-        checkpoint.succeed();
-      }));
+      assertThat(req.toNetSocket())
+        .isFailure()
+        .verify(checkpoint);
     });
     startServer(testAddress);
     client.request(new RequestOptions(requestOptions).setMethod(HttpMethod.CONNECT))
@@ -4804,19 +5725,22 @@ public abstract class HttpTest extends SimpleHttpTest2 {
 
     startServer(testAddress);
 
-    client.request(HttpMethod.GET, config.port(), config.host(), "/").onComplete(TestUtils.onSuccess(req -> {
-      req.connect().onComplete(TestUtils.onSuccess(resp -> {
-        assertEquals(200, resp.statusCode());
-        List<String> chunks = new ArrayList<>();
-        resp.handler(chunk -> {
-          chunks.add(chunk.toString());
-        });
-        resp.endHandler(v -> {
-          assertEquals(Arrays.asList("chunk-1", "chunk-2", "chunk-3"), chunks);
-          checkpoint.succeed();
-        });
-      }));
-    }));
+    client
+      .request(HttpMethod.GET, config.port(), config.host(), "/")
+      .compose(req -> req
+        .connect()
+        .expecting(HttpResponseExpectation.SC_OK)
+        .peek(resp -> {
+          List<String> chunks = new ArrayList<>();
+          resp.handler(chunk -> {
+            chunks.add(chunk.toString());
+          });
+          resp.endHandler(v -> {
+            assertEquals(Arrays.asList("chunk-1", "chunk-2", "chunk-3"), chunks);
+            checkpoint.succeed();
+          });
+        }))
+      .await();
   }
 
   @Test
@@ -4873,9 +5797,9 @@ public abstract class HttpTest extends SimpleHttpTest2 {
           if (ar1.succeeded()) {
             task[0].run();
           } else {
-            resp.end().onComplete(onFailure(ar2 -> {
-              checkpoint.succeed();
-            }));
+            assertThat(resp.end())
+              .isFailure()
+              .verify(checkpoint);
           }
         });
       };
@@ -4967,40 +5891,43 @@ public abstract class HttpTest extends SimpleHttpTest2 {
       req.connection().close();
     });
     startServer(testAddress);
-    client.request(new RequestOptions(requestOptions).setMethod(HttpMethod.PUT)).onComplete(TestUtils.onSuccess(req -> {
-      req.setChunked(true);
-      Buffer chunk = randomBuffer(1024);
-      Handler<Void>[] task = new Handler[1];
-      task[0] = v -> {
-        req.write(chunk).onComplete(ar1 -> {
-          if (ar1.succeeded()) {
-            vertx.runOnContext(task[0]);
-          } else {
-            req.end().onComplete(ar2 -> {
-              checkpoint.succeed();
-            });
-          }
-        });
-      };
-      task[0].handle(null);
-    }));
+    client
+      .request(new RequestOptions(requestOptions).setMethod(HttpMethod.PUT))
+      .peek(req -> {
+        req.setChunked(true);
+        Buffer chunk = randomBuffer(1024);
+        Handler<Void>[] task = new Handler[1];
+        task[0] = v -> {
+          req.write(chunk).onComplete(ar1 -> {
+            if (ar1.succeeded()) {
+              vertx.runOnContext(task[0]);
+            } else {
+              req.end().onComplete(ar2 -> {
+                checkpoint.succeed();
+              });
+            }
+          });
+        };
+        task[0].handle(null);
+      })
+      .await();
   }
 
   @Test
-  public void testServerRequestBodyFuture() throws Exception {
+  public void testServerRequestBodyFuture(Checkpoint checkpoint) throws Exception {
     Buffer expected = Buffer.buffer(TestUtils.randomAlphaString(1024));
     server.requestHandler(req -> {
-      req.body().onComplete(TestUtils.onSuccess(body -> {
-        assertEquals(expected, body);
-        req.response().end();
-      }));
+      assertThat(req.body())
+        .peek(body -> assertEquals(expected, body))
+        .compose(body -> req.response().end())
+        .verify(checkpoint);
     });
     startServer(testAddress);
-    client.request(requestOptions)
-      .compose(req ->
-        req
-          .send(expected)
-          .compose(HttpClientResponse::end))
+    client
+      .request(requestOptions)
+      .compose(req -> req
+        .send(expected)
+        .compose(HttpClientResponse::end))
       .await();
   }
 
@@ -5009,68 +5936,116 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     Buffer expected = Buffer.buffer(TestUtils.randomAlphaString(1024));
     CompletableFuture<Void> latch = new CompletableFuture<>();
     server.requestHandler(req -> {
-      req.body().onComplete(TestUtils.onFailure(err -> {
-        checkpoint.succeed();
-      }));
+      assertThat(req.body())
+        .isFailure()
+        .verify(checkpoint);
       latch.complete(null);
     });
     startServer(testAddress);
-    client.request(requestOptions).onComplete(TestUtils.onSuccess(req -> {
-      req.setChunked(true);
-      latch.whenComplete((v, err) -> {
-        req.reset();
-      });
-      req.write(expected);
-    }));
+    client
+      .request(requestOptions)
+      .peek(req -> {
+        req.setChunked(true);
+        latch.whenComplete((v, err) -> {
+          req.reset();
+        });
+        req.write(expected);
+      })
+      .await();
   }
 
   @Test
-  public void testResetClientRequestBeforeActualSend(Checkpoint checkpoint1, Checkpoint checkpoint2) throws Exception {
+  public void testServerRequestFuturesRequestedAfterFailure(Checkpoint checkpoint1, Checkpoint checkpoint2) throws Exception {
+    testServerRequestFuturesRequestedAfterFailure(checkpoint1, checkpoint2, true);
+  }
+
+  @Test
+  public void testServerRequestFuturesRequestedAfterFailureWithoutHandler(Checkpoint checkpoint1, Checkpoint checkpoint2) throws Exception {
+    testServerRequestFuturesRequestedAfterFailure(checkpoint1, checkpoint2, false);
+  }
+
+  private void testServerRequestFuturesRequestedAfterFailure(Checkpoint checkpoint1, Checkpoint checkpoint2, boolean requestExceptionHandler) throws Exception {
+    server.requestHandler(req -> {
+      Handler<Throwable> onFailure = err -> vertx.setTimer(10, id -> {
+        Future<Buffer> body = req.body();
+        Future<Void> end = req.end();
+        Future.join(body, end).onComplete(ar -> {
+          assertTrue(body.failed());
+          assertTrue(end.failed());
+          checkpoint1.succeed();
+        });
+      });
+      if (requestExceptionHandler) {
+        req.exceptionHandler(onFailure);
+      } else {
+        req.response().exceptionHandler(onFailure);
+      }
+      checkpoint2.succeed();
+    });
+    startServer(testAddress);
+    HttpClientRequest request = client.request(requestOptions).await();
+    request.setChunked(true).write("chunk");
+    checkpoint2.awaitSuccess();
+    request.reset();
+  }
+
+  @Test
+  public void testResetClientRequestBeforeActualSend(Checkpoint checkpoint) throws Exception {
     server.requestHandler(req -> {
     });
     startServer(testAddress);
-    client.request(requestOptions).onComplete(TestUtils.onSuccess(req -> {
-      req.response().onComplete(TestUtils.onFailure(err -> {
-        assertTrue(err instanceof StreamResetException);
-        checkpoint1.succeed();
-      }));
-      req.exceptionHandler(err -> {
-        assertTrue(err instanceof StreamResetException);
-        checkpoint2.succeed();
-      }).reset();
-    }));
+    assertThat(client.request(requestOptions))
+      .compose(req -> {
+        req.exceptionHandler(err -> {
+          assertTrue(err instanceof StreamResetException);
+          checkpoint.succeed();
+        }).reset();
+        return req.response();
+      })
+      .isFailure()
+      .asInstanceOf(StreamResetException.class)
+      .await();
   }
 
   @Test
-  public void testResetFromNonVertxThread(Checkpoint checkpoint) throws Exception {
+  public void testResetFromNonVertxThread(Checkpoint checkpoint1, Checkpoint checkpoint2) throws Exception {
     server.requestHandler(req -> {
     });
     startServer(testAddress);
     Context ctx = vertx.getOrCreateContext();
     ctx.runOnContext(v -> {
-      client.request(requestOptions)
-        .onComplete(TestUtils.onSuccess(req -> {
+      client
+        .request(requestOptions)
+        .peek(req -> {
           req.exceptionHandler(err -> {
             assertSame(Vertx.currentContext(), ctx);
-            checkpoint.succeed();
+            checkpoint1.succeed();
           });
           new Thread(req::reset).start();
-      }));
+        })
+        .onComplete(checkpoint2);
     });
   }
 
   @Test
-  public void testResetClientRequestInProgress(Checkpoint checkpoint1, Checkpoint checkpoint2) throws Exception {
+  public void testResetClientRequestInProgress(Checkpoint checkpoint1, Checkpoint checkpoint2, Checkpoint checkpoint3) throws Exception {
     server.requestHandler(req -> {
     });
     startServer(testAddress);
     Context ctx = vertx.getOrCreateContext();
     ctx.runOnContext(v -> {
-      client.request(requestOptions).onComplete(TestUtils.onSuccess(req -> {
-        req.response().onComplete(TestUtils.onFailure(err -> checkpoint1.succeed()));
-        req.exceptionHandler(err -> checkpoint2.succeed());
-        req.writeHead().onComplete(TestUtils.onSuccess(version -> req.reset(0)));
-      }));
+      client
+        .request(requestOptions)
+        .compose(req -> {
+          assertThat(req.response())
+            .isFailure()
+            .verify(checkpoint1);
+          req.exceptionHandler(err -> checkpoint2.succeed());
+          return req
+            .writeHead()
+            .compose(version -> req.reset(0));
+        })
+        .onComplete(checkpoint3);
     });
   }
 
@@ -5081,17 +6056,23 @@ public abstract class HttpTest extends SimpleHttpTest2 {
       fut.complete(null);
     });
     startServer(testAddress);
-    client.request(requestOptions).onComplete(TestUtils.onSuccess(req -> {
-      Context ctx = Vertx.currentContext();
-      req.response().onComplete(TestUtils.onFailure(err -> checkpoint.succeed()));
-      req.exceptionHandler(err -> Assert.fail());
-      req.end();
-      fut.thenAccept(v2 -> {
-        ctx.runOnContext(v3 -> {
-          req.reset(0);
+    client
+      .request(requestOptions)
+      .compose(req -> {
+        Context ctx = Vertx.currentContext();
+        assertThat(req.response())
+          .isFailure()
+          .verify(checkpoint);
+        req.exceptionHandler(err -> Assert.fail());
+        Future<Void> end = req.end();
+        fut.thenAccept(v2 -> {
+          ctx.runOnContext(v3 -> {
+            req.reset(0);
+          });
         });
-      });
-    }));
+        return end;
+      })
+      .await();
   }
 
   @Test
@@ -5105,20 +6086,58 @@ public abstract class HttpTest extends SimpleHttpTest2 {
       resp.end();
     });
     startServer(testAddress);
-    client.request(requestOptions).onComplete(TestUtils.onSuccess(req -> {
-      req.send().onComplete(TestUtils.onSuccess(resp -> {
-        resp.handler(buff -> {
-          Assert.fail();
-        });
-        resp.endHandler(v -> {
-          Assert.fail();
-        });
-        req.connection().close().onComplete(TestUtils.onSuccess(v -> {
-          checkpoint.succeed();
-        }));
-        req.reset();
-      }));
-    }));
+    client
+      .request(requestOptions)
+      .compose(req -> req
+        .send()
+        .peek(resp -> {
+          resp.handler(buff -> {
+            Assert.fail();
+          });
+          resp.endHandler(v -> {
+            Assert.fail();
+          });
+          resp.request().connection().close().onComplete(checkpoint);
+          resp.request().reset();
+        }))
+      .await();
+  }
+
+  @Test
+  public void testResetClientRequestNotYetSentRecyclesLease() throws Exception {
+    testClientRequestNotYetSentRecyclesLease(req -> req.reset());
+  }
+
+  @Test
+  public void testCancelClientRequestNotYetSentRecyclesLease() throws Exception {
+    testClientRequestNotYetSentRecyclesLease(HttpClientRequest::cancel);
+  }
+
+  private void testClientRequestNotYetSentRecyclesLease(Function<HttpClientRequest, Future<?>> abort) throws Exception {
+    // Allow a single request at a time, the second request can only proceed when the lease is recycled
+    HttpServerConfig serverConfig = config.forServer().setMaxConcurrency(1).config();
+    server = vertx.httpServerBuilder()
+      .with(serverConfig)
+      .with(config.forServer().sslOptions())
+      .build();
+    server.requestHandler(req -> req.response().end());
+    startServer(testAddress);
+    PoolOptions poolOptions = new PoolOptions()
+      .setHttp1MaxSize(1)
+      .setHttp2MaxSize(1)
+      .setHttp3MaxSize(1);
+    client = config
+      .forClient()
+      .create(vertx, poolOptions);
+    HttpClientRequest request = client.request(requestOptions).await();
+    HttpConnection connection = request.connection();
+    abort.apply(request).await();
+    HttpClientRequest next = client.request(requestOptions).await(10, TimeUnit.SECONDS);
+    assertSame(connection, next.connection());
+    next
+      .send()
+      .compose(HttpClientResponse::end)
+      .await(10, TimeUnit.SECONDS);
   }
 
   @Test
@@ -5126,12 +6145,14 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     server.requestHandler(req -> {
     });
     startServer(testAddress);
-    client.request(requestOptions).onComplete(TestUtils.onSuccess(req -> {
-      assertTrue(req.reset().succeeded());
-      req.end("body").onComplete(TestUtils.onFailure(err -> {
-        checkpoint.succeed();
-      }));
-    }));
+    client.request(requestOptions)
+      .peek(req -> {
+        assertTrue(req.reset().succeeded());
+        assertThat(req.end("body"))
+          .isFailure()
+          .verify(checkpoint);
+      })
+      .await();
   }
 
   @Test
@@ -5162,16 +6183,18 @@ public abstract class HttpTest extends SimpleHttpTest2 {
       resp.write("chunk");
     });
     startServer(testAddress);
-    client.request(requestOptions).onComplete(TestUtils.onSuccess(req -> {
-      req.send().onComplete(TestUtils.onSuccess(resp -> {
-        resp.handler(chunk -> {
-          req.cancel().onComplete(TestUtils.onSuccess(b -> {
-            assertTrue(b);
-            checkpoint2.succeed();
-          }));
-        });
-      }));
-    }));
+    client
+      .request(requestOptions)
+      .compose(req -> req
+        .send()
+        .peek(resp -> {
+          resp.handler(chunk -> {
+            assertThat(resp.request().cancel())
+              .peek(b -> assertTrue(b))
+              .verify(checkpoint2);
+          });
+        }))
+      .await();
   }
 
   @Test
@@ -5514,24 +6537,23 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     });
     startServer(testAddress);
     Context ctx = vertx.getOrCreateContext();
-    CompletableFuture<HttpClientRequest> reqFut = new CompletableFuture<>();
+    Promise<HttpClientRequest> reqPromise = Promise.promise();
     ctx.runOnContext(v -> {
       client = createHttpClient();
-      client.request(requestOptions).onComplete(TestUtils.onSuccess(req -> {
-        Future<HttpClientResponse> response = req.response();
-        response.onComplete(checkpoint1);
-        reqFut.complete(req);
-      }));
+      client.request(requestOptions)
+        .onSuccess(req -> req.response().onComplete(checkpoint1))
+        .onComplete(reqPromise);
     });
-    HttpClientRequest req = reqFut.get(10, TimeUnit.SECONDS);
+    HttpClientRequest req = reqPromise.future().await(10, TimeUnit.SECONDS);
     Future<Void> endFut = req.end("msg");
     waitUntil(endFut::succeeded);
     // Set the handler after the future
-    endFut.onComplete(TestUtils.onSuccess(v -> {
+    endFut.onComplete((v, err) -> {
+      assertNull(err);
       assertNotNull(Vertx.currentContext());
       TestUtils.assertSameEventLoop(ctx, Vertx.currentContext());
       checkpoint2.succeed();
-    }));
+    });
   }
 
   @Test
@@ -5596,7 +6618,7 @@ public abstract class HttpTest extends SimpleHttpTest2 {
   }
 
   @Test
-  public void testClientRequestFlowControlDifferentEventLoops(Checkpoint checkpoint) throws Exception {
+  public void testClientRequestFlowControlDifferentEventLoops() throws Exception {
     Promise<Void> resume = Promise.promise();
     server.requestHandler(req -> {
       req.pause();
@@ -5608,33 +6630,36 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     startServer(testAddress);
     client = createHttpClient(new PoolOptions().setHttp1MaxSize(1));
     Buffer chunk = Buffer.buffer(TestUtils.randomAlphaString(1024));
-    client.request(requestOptions).onComplete(TestUtils.onSuccess(req1 -> {
-      assertTrue(req1.reset().succeeded());
-      new Thread(() -> {
-        Context ctx = vertx.getOrCreateContext();
-        ctx.runOnContext(v1 -> {
-          client.request(requestOptions).onComplete(TestUtils.onSuccess(req2 -> {
-            assertSame(ctx, vertx.getOrCreateContext());
-            req2.setChunked(true);
-            while (!req2.writeQueueFull()) {
-              req2.write(chunk);
-            }
-            resume.complete();
-            req2.drainHandler(v -> {
-              assertSame(ctx, vertx.getOrCreateContext());
-              req2.end();
-            });
-            req2.response().onComplete(TestUtils.onSuccess(resp -> {
-              assertSame(ctx, vertx.getOrCreateContext());
-              resp.end().onComplete(TestUtils.onSuccess(v2 -> {
-                assertSame(ctx, vertx.getOrCreateContext());
-                checkpoint.succeed();
-              }));
-            }));
-          }));
+    HttpClientRequest req1 = client
+      .request(requestOptions)
+      .await();
+    req1
+      .reset()
+      .await();
+    ContextInternal ctx = ((VertxInternal) vertx).createEventLoopContext();
+    ctx.<Void>future(p -> client
+      .request(requestOptions)
+      .compose(req2 -> {
+        assertSame(ctx, vertx.getOrCreateContext());
+        req2.setChunked(true);
+        while (!req2.writeQueueFull()) {
+          req2.write(chunk);
+        }
+        resume.complete();
+        req2.drainHandler(v -> {
+          assertSame(ctx, vertx.getOrCreateContext());
+          req2.end();
         });
-      }).start();
-    }));
+        return req2
+          .response()
+          .compose(resp -> {
+            assertSame(ctx, vertx.getOrCreateContext());
+            return resp.end();
+          });
+      })
+      .peek(v -> assertSame(ctx, vertx.getOrCreateContext()))
+      .onComplete(p))
+      .await();
   }
 
   @Test
@@ -5647,7 +6672,7 @@ public abstract class HttpTest extends SimpleHttpTest2 {
         HttpServer server = createHttpServer();
         server.requestHandler(req -> {
         });
-        startServer(SocketAddress.inetSocketAddress(config.port() + i, config.host()), server);
+        startServer(inetSocketAddress(config.port() + i, config.host()), server);
         servers.add(server);
       }
       client = httpClientBuilder()
@@ -5659,10 +6684,12 @@ public abstract class HttpTest extends SimpleHttpTest2 {
         })
         .build();
       for (int i = 0;i < num;i++) {
-        client.request(new RequestOptions()
-          .setHost(config.host())
-          .setPort(config.port() + i))
-          .onComplete(TestUtils.onSuccess(HttpClientRequest::send));
+        HttpClientRequest req = client
+          .request(new RequestOptions()
+            .setHost(config.host())
+            .setPort(config.port() + i))
+          .await();
+        req.send();
       }
       assertWaitUntil(() -> inflight.get() == num);
       client
@@ -5682,25 +6709,23 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     });
     startServer(testAddress);
     int numReq = 3;
-    CountDownLatch latch = new CountDownLatch(numReq);
+    List<Future<?>> futures = new ArrayList<>();
     for (int i = 0;i < numReq;i++) {
-      client.request(requestOptions).onComplete(TestUtils.onSuccess(req -> {
-        req.send().onComplete(TestUtils.onSuccess(resp -> {
-          contexts.add(((ContextInternal)Vertx.currentContext()).nettyEventLoop());
-          latch.countDown();
-        }));
-      }));
+      futures.add(client.request(requestOptions)
+        .compose(req -> req
+          .send()
+          .peek(resp -> contexts.add(((ContextInternal)Vertx.currentContext()).nettyEventLoop()))));
     }
-    TestUtils.awaitLatch(latch);
+    Future.all(futures).await();
     assertEquals(1, contexts.size());
   }
 
   @Test
-  public void testHttpServerEndHandlerSuccess() throws Exception {
+  public void testHttpServerEndHandlerSuccess(Checkpoint checkpoint) throws Exception {
     server.requestHandler(req -> {
-      req.end().onComplete(TestUtils.onSuccess(v -> {
-        req.response().end();
-      }));
+      assertThat(req.end())
+        .compose(v -> req.response().end())
+        .verify(checkpoint);
     });
     startServer(testAddress);
 
@@ -5716,9 +6741,9 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     Promise<Void> promise = Promise.promise();
     server.requestHandler(req -> {
       promise.complete();
-      req.end().onComplete(TestUtils.onFailure(err -> {
-        checkpoint.succeed();
-      }));
+      assertThat(req.end())
+        .isFailure()
+        .verify(checkpoint);
     });
     startServer(testAddress);
     RequestOptions opts = new RequestOptions(requestOptions).setMethod(PUT);
@@ -5824,7 +6849,7 @@ public abstract class HttpTest extends SimpleHttpTest2 {
       client
         .request(new RequestOptions().setHost(TestUtils.NON_ROUTABLE_HOST).setPort(config.port()))
         .await();
-    }).isInstanceOf(ConnectTimeoutException.class);
+    }).isInstanceOf(TimeoutException.class);
   }
 
   @Test
@@ -5902,35 +6927,6 @@ public abstract class HttpTest extends SimpleHttpTest2 {
     }
   }
 
-  @WithDnsServer(records = {@DnsRecord(name = "vertx.io", address = "127.0.0.1"), @DnsRecord(name = "vertx.io", address = "127.0.0.2")})
-  @Test
-  public void testDnsClientSideLoadBalancingDisabled(Checkpoint checkpoint) throws Exception {
-    testDnsClientSideLoadBalancing(checkpoint, false);
-  }
-
-  @WithDnsServer(records = {@DnsRecord(name = "vertx.io", address = "127.0.0.1"), @DnsRecord(name = "vertx.io", address = "127.0.0.2")})
-  @Test
-  public void testDnsClientSideLoadBalancingEnabled(Checkpoint checkpoint) throws Exception {
-    testDnsClientSideLoadBalancing(checkpoint, true);
-  }
-
-  private void testDnsClientSideLoadBalancing(Checkpoint checkpoint, boolean enabled) throws Exception {
-    AtomicInteger val = new AtomicInteger();
-    HttpClient client = config
-      .forClient()
-      .setConnectTimeout(Duration.ofMillis(500))
-      .builder(vertx)
-      .withLoadBalancer(enabled ? endpoints -> () -> {
-        val.set(endpoints.size());
-        return 0;
-      } : null)
-      .build();
-    client.request(HttpMethod.GET,"vertx.io", "/").onComplete(TestUtils.onFailure(err -> {
-      assertEquals(enabled ? 2 : 0, val.get());
-      checkpoint.succeed();
-    }));
-  }
-
   @Test
   public void testConcurrentWrites1() throws Exception {
     testConcurrentWrites(req -> req
@@ -5945,8 +6941,9 @@ public abstract class HttpTest extends SimpleHttpTest2 {
         while (!latch.get()) {
         }
         req.write("msg2");
-        req.end();
-        return req.response();
+        return req
+          .end()
+          .compose(ended -> req.response());
       }));
   }
 
@@ -5963,8 +6960,9 @@ public abstract class HttpTest extends SimpleHttpTest2 {
       }
       req.write("msg1");
       req.write("msg2");
-      req.end();
-      return req.response();
+      return req
+        .end()
+        .compose(v -> req.response());
     });
   }
 
@@ -5996,25 +6994,28 @@ public abstract class HttpTest extends SimpleHttpTest2 {
         .onComplete(checkpoint);
     });
     startServer(testAddress);
-    client.request(requestOptions).onComplete(TestUtils.onSuccess(req -> {
-      req.send().onComplete(TestUtils.onSuccess(response -> {
-        response.handler(chunk -> {
-          Assert.fail();
-        });
-        response.endHandler(v -> {
-          Assert.fail();
-        });
-        vertx.setTimer(200, id -> {
-          response.handler(null);
-          response.endHandler(null);
-          response.bodyHandler(body -> {
-            assertEquals("body", body.toString());
-            checkpoint.succeed();
+    client
+      .request(requestOptions)
+      .compose(req -> req
+        .send()
+        .peek(response -> {
+          response.handler(chunk -> {
+            Assert.fail();
           });
-          continuation.get().run();
-        });
-      }));
-    }));
+          response.endHandler(v -> {
+            Assert.fail();
+          });
+          vertx.setTimer(200, id -> {
+            response.handler(null);
+            response.endHandler(null);
+            response.bodyHandler(body -> {
+              assertEquals("body", body.toString());
+              checkpoint.succeed();
+            });
+            continuation.get().run();
+          });
+        }))
+      .await();
   }
 
   @Test
@@ -6085,41 +7086,186 @@ public abstract class HttpTest extends SimpleHttpTest2 {
   }
 
   @Test
-  public void testResolverKeepAlive() throws Exception {
-    client = ((HttpClientBuilderInternal)httpClientBuilder()
-      .with(new PoolOptions().setCleanerPeriod(50)))
-      .resolverIdleTimeout(Duration.ofMillis(50))
-      .build();
+  public void testNoAuthority() throws Exception {
+    Assume.assumeTrue(testAddress.isInetSocket());
+    assertEquals(testAddress.toString(), testNoAuthority(false).toString());
+  }
+
+  @Test
+  public void testForceNoAuthority() throws Exception {
+    Assume.assumeTrue(testAddress.isInetSocket() && config.version() != HttpVersion.HTTP_3);
+    assertEquals("null", testNoAuthority(true).toString());
+  }
+
+  public Buffer testNoAuthority(boolean force) throws Exception {
     server.requestHandler(request -> {
-      request.response().end();
+      request
+        .response()
+        .end("" + request.authority());
     });
+
     startServer(testAddress);
-    // Create a connection to the server first (warm-up) before
-    // we test the origin resolver
-    client.request(requestOptions)
-      .compose(request -> request
-        .send()
-        .expecting(HttpResponseExpectation.SC_OK)
-        .compose(HttpClientResponse::end))
-      .await();
-    long now = System.currentTimeMillis();
-    vertx.setPeriodic(1, id -> {
-      if (System.currentTimeMillis() - now > 500) {
-        vertx.cancelTimer(id);
-      }
-      client.request(requestOptions)
-        .compose(request -> request
+
+    return client
+      .request(new RequestOptions().setServer(testAddress))
+      .compose(request -> {
+        assertEquals(testAddress.toString(), request.authority().toString());
+        if (force) {
+          request.authority(null);
+        }
+        return request
           .send()
           .expecting(HttpResponseExpectation.SC_OK)
-          .compose(HttpClientResponse::end));
+          .compose(HttpClientResponse::body);
+      })
+      .await();
+  }
+
+  @Test
+  public void testPausedCompleteResponseAfterConnectionClose() throws Exception {
+    Buffer expected = Buffer.buffer("response body");
+    Promise<HttpConnection> serverConn = Promise.promise();
+    server.requestHandler(req -> {
+      serverConn.complete(req.connection());
+      req.response().end(expected);
     });
-    EndpointResolverInternal originResolver = ((HttpClientInternal) client).originResolver();
-    assertWaitUntil(() -> originResolver.size() == 1);
-    long abc = System.currentTimeMillis();
-    assertWaitUntil(() -> originResolver.size() == 0);
-    long delta = System.currentTimeMillis() - abc;
-    System.out.println(delta);
-    assertTrue(delta >= 500);
-    assertTrue(delta <= 1000);
+    startServer(testAddress);
+
+    Promise<HttpClientResponse> paused = Promise.promise();
+    Promise<Throwable> requestFailure = Promise.promise();
+    AtomicBoolean responseEnded = new AtomicBoolean();
+    client
+      .request(new RequestOptions(requestOptions).setMethod(HttpMethod.POST))
+      .compose(request -> {
+        request.setChunked(true);
+        request.exceptionHandler(requestFailure::complete);
+        request.write("unfinished request");
+        return request
+          .response()
+          .peek(response -> {
+            response.pause();
+            response.endHandler(v -> responseEnded.set(true));
+            response.body();
+            paused.complete(response);
+          });
+      })
+      .await();
+    HttpClientResponse response = paused.future().await();
+    serverConn
+      .future()
+      .await()
+      .close()
+      .await();
+    Throwable throwable = requestFailure.future().await();
+    assertTrue(throwable instanceof HttpClosedException);
+    Future<Buffer> responseBody = response.body();
+    response.resume();
+    Buffer body = responseBody.await();
+    assertEquals(expected, body);
+    assertTrue(responseEnded.get());
+  }
+
+  @Test
+  public void testTrailersRace(Checkpoint checkpoint) throws Exception {
+
+    server.requestHandler(req -> {
+      req.response()
+        .setChunked(true)
+        .putTrailer("my-trailer", "trailer-value")
+        .end(Buffer.buffer("hello"));
+    });
+
+    startServer();
+
+    int n = 8;
+    CountDownLatch latch = checkpoint.asLatch(n);
+
+    List<Future<?>> futures = new ArrayList<>();
+    for (int i = 0; i < n;i++) {
+      ContextInternal ctx = ((VertxInternal) vertx).createEventLoopContext();
+      futures.add(ctx.<HttpClientResponse>future(p -> client
+        .request(requestOptions)
+        .compose(req -> req
+          .send()
+          .peek(resp -> {
+            resp.endHandler(v2 -> {
+              assertNotNull(resp.getTrailer("my-trailer"));
+              latch.countDown();
+            });
+          }))
+        .onComplete(p)));
+    }
+    Future.all(futures).await();
+    checkpoint.awaitSuccess();
+  }
+
+  @Test
+  public void testSendAfterRequestEndedWithFailure() throws Exception {
+    server.requestHandler(req -> req.response().end());
+    startServer(testAddress);
+    HttpClientRequest request = client
+      .request(requestOptions)
+      .await();
+    request
+      .end()
+      .await();
+    List<Future<HttpClientResponse>> variants = Arrays.asList(
+      request.send(),
+      request.send("body"),
+      request.send(Buffer.buffer("body")));
+    for (Future<HttpClientResponse> variant : variants) {
+      try {
+        variant.await(20, java.util.concurrent.TimeUnit.SECONDS);
+        fail();
+      } catch (IllegalStateException expected) {
+      }
+    }
+  }
+
+  @Test
+  public void testServerMessageWrite() throws Exception {
+    AtomicReference<Future<Void>> ref1 = new AtomicReference<>();
+    AtomicReference<Future<Void>> ref2 = new AtomicReference<>();
+    server.requestHandler(request -> {
+      HttpServerResponse response = request
+        .response()
+        .setChunked(true);
+      ref1.set(response.write("chunk"));
+      ref2.set(response.end("last"));
+    });
+    startServer();
+    client.request(new RequestOptions(requestOptions).setPort(server.actualPort()))
+      .compose(req -> req
+        .send()
+        .expecting(HttpResponseExpectation.SC_OK)
+        .compose(HttpClientResponse::body));
+    TestUtils.assertWaitUntil(() -> ref1.get() != null);
+    TestUtils.assertWaitUntil(() -> ref2.get() != null);
+    assertTrue(ref1.get() instanceof WriteResult);
+    assertTrue(ref2.get() instanceof WriteResult);
+  }
+
+  @Test
+  public void testWriteResult() throws Exception {
+    Buffer chunk = Buffer.buffer(TestUtils.randomAlphaString(256));
+    server.requestHandler(request -> {
+      HttpServerResponse response = request.response();
+      while (true) {
+        WriteResult writeResult = (WriteResult) response.write(chunk);
+        if (!writeResult.isWritable()) {
+          writeResult.drainHandler(v -> {
+            response.end();
+          });
+          break;
+        }
+      }
+    });
+    startServer();
+    client.request(new RequestOptions(requestOptions).setPort(server.actualPort()))
+      .compose(req -> req
+        .send()
+        .expecting(HttpResponseExpectation.SC_OK)
+        .compose(HttpClientResponse::body))
+      .await();
   }
 }

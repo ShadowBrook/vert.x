@@ -117,7 +117,7 @@ public class InboundMessageQueueSingleThreadTest extends InboundMessageQueueTest
     AtomicInteger writable = new AtomicInteger();
     queue = buffer(elt -> {
       if (received.decrementAndGet() == 0) {
-        queue.write(next);
+        queue.add(next);
       }
     }, 4, 4)
       .drainHandler(v2 -> {
@@ -268,7 +268,7 @@ public class InboundMessageQueueSingleThreadTest extends InboundMessageQueueTest
     queue = buffer(elt -> {
       emitted.add(elt);
       if (elt == 2) {
-        queue.write(Arrays.asList(4, 5));
+        queue.add(Arrays.asList(4, 5));
         // Check that we haven't re-entered the handler
         assertEquals(Arrays.asList(0, 1, 2), emitted);
       }
@@ -300,16 +300,16 @@ public class InboundMessageQueueSingleThreadTest extends InboundMessageQueueTest
     List<Integer> dropped = Collections.synchronizedList(new ArrayList<>());
     queue = new TestChannel(elt -> emitted.incrementAndGet(), 4, 4) {
       @Override
-      protected void handleDispose(Integer msg) {
+      protected void handleRelease(Integer msg) {
         dropped.add(msg);
         if (msg == 0) {
-          queue.write(1);
+          queue.add(1);
         }
       }
     };
     producerTask(() -> {
       queue.pause();
-      queue.write(0);
+      queue.add(0);
       queue.close();
       assertEquals(0, emitted.get());
       assertEquals(Arrays.asList(0, 1), dropped);
@@ -318,26 +318,95 @@ public class InboundMessageQueueSingleThreadTest extends InboundMessageQueueTest
   }
 
   @Test
-  public void testCloseWhenDraining() {
-    List<Integer> emitted = Collections.synchronizedList(new ArrayList<>());;
-    List<Integer> dropped = Collections.synchronizedList(new ArrayList<>());
+  public void testCloseInResumeCallback() {
+    List<Integer> emitted = new ArrayList<>();
+    AtomicBoolean resumed = new AtomicBoolean();
     queue = new TestChannel(elt -> {
       emitted.add(elt);
-      if (elt == 0) {
-        queue.close();
-        assertEquals(Collections.emptyList(), dropped);
+      if (elt == 2) {
+        queue.pause();
       }
-    }, 4, 4) {
+    }, 2, 4) {
       @Override
-      protected void handleDispose(Integer msg) {
-        dropped.add(msg);
+      protected void handleResume() {
+        super.handleResume();
+        if (!resumed.getAndSet(true)) {
+          emit();
+          close();
+        }
+      }
+      @Override
+      protected Integer releaseMessage(Integer msg) {
+        return -msg;
       }
     };
     producerTask(() -> {
       queue.fill();
-      assertEquals(List.of(1, 2, 3), dropped);
-      assertEquals(List.of(0), emitted);
+      assertEquals(List.of(0, 1, 2), emitted);
+      queue.fetch(2);
+    });
+    assertWaitUntil(() -> emitted.size() == 5);
+    assertEquals(List.of(0, 1, 2, -3, -4), emitted);
+  }
+
+  @Test
+  public void testCloseWhenDraining() {
+    List<Integer> emitted = Collections.synchronizedList(new ArrayList<>());;
+    List<Integer> released = Collections.synchronizedList(new ArrayList<>());
+    queue = new TestChannel(elt -> {
+      emitted.add(elt);
+      if (elt == 0) {
+        queue.close();
+        assertEquals(Collections.emptyList(), released);
+      }
+    }, 4, 4) {
+      @Override
+      protected Integer releaseMessage(Integer msg) {
+        released.add(msg);
+        return -msg;
+      }
+    };
+    producerTask(() -> {
+      queue.fill();
+      assertEquals(List.of(1, 2, 3), released);
+      assertEquals(List.of(0, -1, -2, -3), emitted);
       testComplete();
+    });
+    await();
+  }
+
+  @Test
+  public void testCloseWhenDrainingNeedsDrain() {
+    List<Integer> emitted = Collections.synchronizedList(new ArrayList<>());;
+    queue = new TestChannel(elt -> {
+      emitted.add(elt);
+      switch (elt) {
+        case 0:
+          queue.close();
+          break;
+        case -1:
+          queue.pause();
+          break;
+        case -2:
+          queue.pause();
+          queue.fetch(1);
+          break;
+        case -3:
+          testComplete();
+          break;
+        default:
+          break;
+      }
+    }, 4, 4) {
+      @Override
+      protected Integer releaseMessage(Integer msg) {
+        return -msg;
+      }
+    };
+    producerTask(() -> {
+      queue.fill();
+      assertEquals(List.of(0, -1), emitted);
+      queue.fetch(1);
     });
     await();
   }

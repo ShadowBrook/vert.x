@@ -20,6 +20,7 @@ import io.vertx.core.Future;
 import io.vertx.core.http.WebSocketFrameType;
 import io.vertx.core.http.impl.HttpUtils;
 import io.vertx.core.internal.ContextInternal;
+import io.vertx.core.internal.streams.WriteResult;
 import io.vertx.core.net.impl.VertxConnection;
 import io.vertx.core.spi.metrics.*;
 
@@ -36,7 +37,7 @@ import static io.vertx.core.spi.metrics.Metrics.METRICS_ENABLED;
  */
 public final class WebSocketConnectionImpl extends VertxConnection {
 
-  private final long closingTimeoutMS;
+  private long closingTimeoutMS;
   private ScheduledFuture<?> closingTimeout;
   private final boolean server;
   private final WebSocketMetrics webSocketMetrics;
@@ -83,7 +84,7 @@ public final class WebSocketConnectionImpl extends VertxConnection {
     return shutdown(reason, Duration.ZERO);
   }
 
-  public Future<Void> shutdown(Object reason, Duration timeout) {
+  public WriteResult shutdown(Object reason, Duration timeout) {
     this.reason = reason;
     return shutdown(timeout);
   }
@@ -137,6 +138,7 @@ public final class WebSocketConnectionImpl extends VertxConnection {
 
   @Override
   public boolean handleException(Throwable t) {
+    closingTimeoutMS = 0L;
     WebSocketImplBase<?> ws = webSocket;
     if (ws != null) {
       ws.context().execute(t, ws::handleException);

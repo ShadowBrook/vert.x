@@ -11,6 +11,7 @@
 package io.vertx.core.http.impl.http2.multiplex;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
@@ -105,15 +106,12 @@ public abstract class Http2MultiplexConnection<S extends Http2Stream> extends Co
 
   void receiveData(ChannelHandlerContext chctx, int streamId, ByteBuf content, boolean ended, int initialWindowSize) {
     StreamChannel channel = channels.get(streamId);
-    ByteBuf buffer = VertxByteBufAllocator.DEFAULT.heapBuffer(content.readableBytes());
-    buffer.writeBytes(content, content.readerIndex(), content.readableBytes());
-    Buffer buff = BufferInternal.buffer(buffer);
-    channel.bytesConsumed += buff.length();
+    channel.bytesConsumed += content.readableBytes();
     if (channel.bytesConsumed > initialWindowSize) {
       chctx.channel().config().setAutoRead(false);
     }
     S stream = channel.stream;
-    stream.onData(buff);
+    stream.onData(content);
     if (ended) {
       stream.onTrailers();
     }
@@ -183,6 +181,10 @@ public abstract class Http2MultiplexConnection<S extends Http2Stream> extends Co
         channel.channelContext.channel().config().setAutoRead(true);
       }
     }
+  }
+
+  public ByteBufAllocator allocator() {
+    return channel.alloc();
   }
 
   public boolean supportsSendFile() {
@@ -394,7 +396,14 @@ public abstract class Http2MultiplexConnection<S extends Http2Stream> extends Co
     }
   }
 
-  void onStreamClose(int streamId) {
+  void onStreamClosed(int streamId) {
+    StreamChannel channel = channels.get(streamId);
+    if (channel != null) {
+      channel.channelContext.channel().config().setAutoRead(true);
+    }
+  }
+
+  void onStreamInactive(int streamId) {
     StreamChannel streamChannel = channels.remove(streamId);
     if (streamChannel != null) {
       S stream = streamChannel.stream;

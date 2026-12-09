@@ -17,8 +17,10 @@ import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
 import io.netty.handler.ssl.SslHandler;
+import io.netty.handler.stream.ChunkedWriteHandler;
 import io.vertx.core.Future;
 import io.vertx.core.Handler;
+import io.vertx.core.Promise;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.internal.buffer.BufferInternal;
 import io.vertx.core.eventbus.Message;
@@ -26,6 +28,7 @@ import io.vertx.core.eventbus.MessageConsumer;
 import io.vertx.core.http.impl.HttpUtils;
 import io.vertx.core.internal.ContextInternal;
 import io.vertx.core.internal.PromiseInternal;
+import io.vertx.core.net.impl.SslEngineUtils;
 import io.vertx.core.internal.tls.ClientSslContextManager;
 import io.vertx.core.internal.tls.ServerSslContextManager;
 import io.vertx.core.internal.tls.SslContextManager;
@@ -37,6 +40,7 @@ import io.vertx.core.net.impl.StreamChannelBase;
 import io.vertx.core.spi.metrics.TransportMetrics;
 
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 /**
@@ -120,6 +124,16 @@ public class NetSocketImpl extends StreamChannelBase<NetSocketImpl> implements N
     } else if (remoteAddress == null && !(sslOptions instanceof ServerSSLOptions)) {
       return context.failedFuture("Server socket upgrade must use ServerSSLOptions");
     }
+    Promise<Void> ret = context.promise();
+    if (channel.eventLoop().inEventLoop()) {
+      sslUpgrade(serverName, sslOptions, msg, ret);
+    } else {
+      channel.eventLoop().execute(() -> sslUpgrade(serverName, sslOptions, msg, ret));
+    }
+    return ret.future();
+  }
+
+  private void sslUpgrade(String serverName, SSLOptions sslOptions, ByteBuf msg, Promise<Void> p2) {
     List<String> applicationProtocols;
     if (sslOptions.isUseAlpn()) {
       applicationProtocols = sslOptions.getApplicationLayerProtocols();
@@ -132,22 +146,25 @@ public class NetSocketImpl extends StreamChannelBase<NetSocketImpl> implements N
       if (sslOptions instanceof ClientSSLOptions) {
         ClientSSLOptions clientSSLOptions =  (ClientSSLOptions) sslOptions;
         ClientSslContextManager clientSslContextManager = (ClientSslContextManager)sslContextManager;
+        List<String> resolvedGroups = SslEngineUtils.resolveKeyExchangeGroups(clientSSLOptions.getKeyExchangeGroups(), clientSSLOptions.getPqcEnforcementPolicy());
         f = clientSslContextManager.resolveSslContextProvider(clientSSLOptions, context)
-          .map(p -> new SslChannelProvider(context.owner(), p, false, clientSSLOptions.isUseHybridKeyExchangeProtocol()));
+          .map(p -> new SslChannelProvider(context.owner(), p, false, resolvedGroups));
       } else {
         ServerSSLOptions serverSSLOptions = (ServerSSLOptions) sslOptions;
         ServerSslContextManager serverSslContextManager = (ServerSslContextManager)sslContextManager;
+        List<String> resolvedGroups = SslEngineUtils.resolveKeyExchangeGroups(serverSSLOptions.getKeyExchangeGroups(), serverSSLOptions.getPqcEnforcementPolicy());
         f = serverSslContextManager.resolveSslContextProvider(serverSSLOptions, context)
-          .map(p -> new SslChannelProvider(context.owner(), p, serverSSLOptions.isSni(), serverSSLOptions.isUseHybridKeyExchangeProtocol()));
+          .map(p -> new SslChannelProvider(context.owner(), p, serverSSLOptions.isSni(), resolvedGroups));
       }
-      return f.compose(provider -> {
+      f.compose(provider -> {
         PromiseInternal<Void> p = context.promise();
         ChannelPromise promise = chctx.newPromise();
         writeToChannel(msg, true, promise);
         promise.addListener(res -> {
+          chctx.channel().config().setAutoRead(true);
           if (res.isSuccess()) {
             ChannelPromise channelPromise = chctx.newPromise();
-            chctx.pipeline().addFirst("handshaker", new SslHandshakeCompletionHandler(channelPromise));
+            SslHandshakeCompletionHandler handshaker = new SslHandshakeCompletionHandler(channelPromise);
             ChannelHandler sslHandler;
             if (sslOptions instanceof ClientSSLOptions) {
               ClientSSLOptions clientSSLOptions = (ClientSSLOptions) sslOptions;
@@ -157,8 +174,20 @@ public class NetSocketImpl extends StreamChannelBase<NetSocketImpl> implements N
               sslHandler = provider.createServerHandler(applicationProtocols, sslOptions.getSslHandshakeTimeout(),
                 sslOptions.getSslHandshakeTimeoutUnit(), HttpUtils.socketAddressToHostAndPort(chctx.channel().remoteAddress()));
             }
-            chctx.pipeline().addFirst("ssl", sslHandler);
+            if (chctx.pipeline().get("proxy-ssl") != null) {
+              chctx.pipeline().addAfter("proxy-ssl", "ssl", sslHandler);
+              chctx.pipeline().addAfter("ssl", "handshaker", handshaker);
+            } else {
+              chctx.pipeline().addFirst("handshaker", handshaker);
+              chctx.pipeline().addFirst("ssl", sslHandler);
+            }
+            if (chctx.pipeline().get("chunkedWriter") == null) {
+              // The connection can no longer use zero-copy, sendFile needs a ChunkedWriteHandler to consume the
+              // chunked file it writes - the pipeline was set up without one since the channel was not encrypted
+              chctx.pipeline().addBefore(chctx.name(), "chunkedWriter", new ChunkedWriteHandler());
+            }
             channelPromise.addListener(p);
+            doPause();
           } else {
             p.fail(res.cause());
           }
@@ -167,15 +196,23 @@ public class NetSocketImpl extends StreamChannelBase<NetSocketImpl> implements N
       }).transform(ar -> {
         doResume();
         return (Future<Void>) ar;
-      });
+      }).onComplete(p2);
     } else {
-      throw new IllegalStateException(); // ???
+      p2.fail("Channel is already using SSL");
     }
   }
 
   @Override
   public String applicationLayerProtocol() {
-    SslHandler handler = channel.pipeline().get(SslHandler.class);
+    // Use the innermost (last) SslHandler: when tunnelling through an HTTPS proxy the pipeline holds
+    // two SslHandlers (leg-1 to the proxy at the head, leg-2 to the origin after it), and the
+    // application protocol is negotiated on the origin (leg-2) handshake.
+    SslHandler handler = null;
+    for (Map.Entry<String, ChannelHandler> entry : channel.pipeline()) {
+      if (entry.getValue() instanceof SslHandler) {
+        handler = (SslHandler) entry.getValue();
+      }
+    }
     if (handler != null) {
       return handler.engine().getApplicationProtocol();
     } else {

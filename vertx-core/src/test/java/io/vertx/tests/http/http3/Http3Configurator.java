@@ -23,6 +23,7 @@ import io.vertx.test.tls.Cert;
 import io.vertx.test.tls.Trust;
 
 import java.time.Duration;
+import java.util.Set;
 import java.util.function.Consumer;
 
 import static io.vertx.test.http.AbstractHttpTest.DEFAULT_HTTPS_HOST;
@@ -143,6 +144,14 @@ public class Http3Configurator implements HttpConfigurator {
         return this;
       }
       @Override
+      public HttpServerConfigurator setMaxConcurrency(int maxConcurrency) {
+        config
+          .getQuicConfig()
+          .getTransportConfig()
+          .setInitialMaxStreamsBidi(1);
+        return this;
+      }
+      @Override
       public HttpServerBuilder builder(Vertx vertx) {
         return vertx.httpServerBuilder().with(config).with(sslOptions);
       }
@@ -192,6 +201,16 @@ public class Http3Configurator implements HttpConfigurator {
         throw new UnsupportedOperationException();
       }
       @Override
+      public HttpClientConfigurator setValidateUri(boolean validateUri) {
+        config.setValidateUri(validateUri);
+        return this;
+      }
+      @Override
+      public HttpClientConfigurator setMultiplexingLimit(int limit) {
+        http3Config.setMultiplexingLimit(limit);
+        return this;
+      }
+      @Override
       public HttpClientConfigurator setLocalAddress(String localAddress) {
         throw new UnsupportedOperationException();
       }
@@ -211,6 +230,24 @@ public class Http3Configurator implements HttpConfigurator {
         return this;
       }
       @Override
+      public HttpClientConfigurator setSameOriginRedirectBlockedHeaders(Set<String> headers) {
+        ClientRedirectConfig redirectConfig = config.getRedirectConfig();
+        if (redirectConfig == null) {
+          config.setRedirectConfig(redirectConfig = new ClientRedirectConfig());
+        }
+        redirectConfig.setSameOriginBlockedHeaders(headers);
+        return this;
+      }
+      @Override
+      public HttpClientConfigurator setCrossOriginRedirectBlockedHeaders(Set<String> headers) {
+        ClientRedirectConfig redirectConfig = config.getRedirectConfig();
+        if (redirectConfig == null) {
+          config.setRedirectConfig(redirectConfig = new ClientRedirectConfig());
+        }
+        redirectConfig.setCrossOriginBlockedHeaders(headers);
+        return this;
+      }
+      @Override
       public HttpClientConfigurator setIdleTimeout(Duration timeout) {
         config.setIdleTimeout(timeout);
         return this;
@@ -218,6 +255,16 @@ public class Http3Configurator implements HttpConfigurator {
       @Override
       public HttpClientConfigurator setKeepAliveTimeout(Duration timeout) {
         http3Config.setKeepAliveTimeout(timeout.toMillis() > 0 ? timeout : null);
+        return this;
+      }
+      @Override
+      public HttpClientConfigurator setMaxRedirectBufferSize(int maxRedirectBufferSize) {
+        ClientRedirectConfig redirectConfig = config.getRedirectConfig();
+        if (redirectConfig == null) {
+          redirectConfig = new ClientRedirectConfig();
+          config.setRedirectConfig(redirectConfig);
+        }
+        redirectConfig.setMaxBufferedSize(maxRedirectBufferSize);
         return this;
       }
       @Override

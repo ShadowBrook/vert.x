@@ -71,7 +71,7 @@ abstract class Http2ConnectionImpl extends ConnectionBase implements Http2FrameL
   private Handler<GoAway> goAwayHandler;
   private Handler<Void> shutdownHandler;
   private Handler<Buffer> pingHandler;
-  private GoAway goAwayStatus;
+  GoAway goAwayStatus;
   private int windowSize;
   private long maxConcurrentStreams;
 
@@ -300,9 +300,7 @@ abstract class Http2ConnectionImpl extends ConnectionBase implements Http2FrameL
   public int onDataRead(ChannelHandlerContext ctx, int streamId, ByteBuf data, int padding, boolean endOfStream) {
     Http2Stream stream = stream(streamId);
     if (stream != null) {
-      data = safeBuffer(data);
-      Buffer buff = BufferInternal.buffer(data);
-      stream.onData(buff);
+      stream.onData(data);
       if (endOfStream) {
         stream.onTrailers();
       }
@@ -512,5 +510,10 @@ abstract class Http2ConnectionImpl extends ConnectionBase implements Http2FrameL
   @Override
   public void writeReset(int streamId, long code, Promise<Void> promise) {
     handler.writeReset(streamId, code, (FutureListener<Void>) promise);
+  }
+
+  @Override
+  public ByteBufAllocator allocator() {
+    return channel.alloc();
   }
 }

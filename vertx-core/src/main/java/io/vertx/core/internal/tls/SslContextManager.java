@@ -19,6 +19,8 @@ import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.ClientAuth;
 import io.vertx.core.impl.utils.LruCache;
 import io.vertx.core.internal.ContextInternal;
+import io.vertx.core.internal.logging.Logger;
+import io.vertx.core.internal.logging.LoggerFactory;
 import io.vertx.core.net.*;
 import io.vertx.core.spi.tls.SslContextFactory;
 
@@ -40,7 +42,7 @@ public abstract class SslContextManager<P extends SslContextProvider> {
   public static io.netty.handler.ssl.ClientAuth mapClientAuth(ClientAuth auth) {
     return CLIENT_AUTH_MAPPING.get(auth);
   }
-
+  private static final Logger log = LoggerFactory.getLogger(SslContextManager.class);
   public static final int DEFAULT_SSL_CONTEXT_PROVIDER_CACHE_SIZE = 64;
   private static final Config NULL_CONFIG = new Config(null, null, null, null, null);
   private static final EnumMap<ClientAuth, io.netty.handler.ssl.ClientAuth> CLIENT_AUTH_MAPPING = new EnumMap<>(ClientAuth.class);
@@ -53,8 +55,9 @@ public abstract class SslContextManager<P extends SslContextProvider> {
 
   protected final Supplier<SslContextFactory> supplier;
   protected final boolean useWorkerPool;
+  private final boolean openSslEngine;
   private final Map<ConfigKey, Future<Config>> configMap;
-  private final Map<ConfigKey, Future<P>> sslContextProviderMap;
+  private final Map<ProviderKey, Future<P>> sslContextProviderMap;
   private boolean closed;
 
   public SslContextManager(SSLEngineOptions sslEngineOptions) {
@@ -66,6 +69,7 @@ public abstract class SslContextManager<P extends SslContextProvider> {
     this.sslContextProviderMap = new LruCache<>(cacheMaxSize);
     this.supplier = sslEngineOptions::sslContextFactory;
     this.useWorkerPool = sslEngineOptions.getUseWorkerThread();
+    this.openSslEngine = sslEngineOptions instanceof OpenSSLEngineOptions;
     this.closed = false;
   }
 
@@ -73,6 +77,42 @@ public abstract class SslContextManager<P extends SslContextProvider> {
    * Resolve the ssl engine options to use for properly running the configured options.
    */
   public static SSLEngineOptions resolveEngineOptions(SSLEngineOptions engineOptions, boolean useAlpn) {
+    return resolveEngineOptions(engineOptions, useAlpn, PqcEnforcementPolicy.RELAXED);
+  }
+
+  /**
+   * Resolve the ssl engine options to use for properly running the configured options,
+   * taking PQC enforcement policy into account.
+   */
+  public static SSLEngineOptions resolveEngineOptions(SSLEngineOptions engineOptions, boolean useAlpn, PqcEnforcementPolicy pqcPolicy) {
+    if (pqcPolicy == null) {
+      pqcPolicy = PqcEnforcementPolicy.RELAXED;
+    }
+    if (pqcPolicy == PqcEnforcementPolicy.STRICT || pqcPolicy == PqcEnforcementPolicy.CLIENT_NEGOTIATED) {
+      if (engineOptions != null) {
+        // we check that the user provided a PQ compliant SSL Engine
+        boolean pqcSupported;
+        if (engineOptions instanceof JdkSSLEngineOptions) {
+          pqcSupported = JdkSSLEngineOptions.isPqcAvailable();
+        } else {
+          pqcSupported = OpenSSLEngineOptions.isPqcAvailable();
+        }
+        if (!pqcSupported) {
+          throw new VertxException("PQC enforcement policy " + pqcPolicy + " requires PQ compliant named groups but the configured SSL engine does not support it");
+        }
+      } else {
+        // the user didn't specify any SSL engine, we pick one for them
+        if (JdkSSLEngineOptions.isPqcAvailable()) {
+          log.debug("JdkSslEngine supports PQ compliant groups, it will be used for the application");
+          engineOptions = new JdkSSLEngineOptions();
+        } else if (OpenSSLEngineOptions.isPqcAvailable()) {
+          log.debug("OpenSslEngine supports PQ compliant groups, it will be used for the application");
+          engineOptions = new OpenSSLEngineOptions();
+        } else {
+          throw new VertxException("PQC enforcement policy " + pqcPolicy + " requires PQ compliant named groups but neither JDK nor OpenSSL support it");
+        }
+      }
+    }
     if (engineOptions == null) {
       if (useAlpn) {
         if (JdkSSLEngineOptions.isAlpnAvailable()) {
@@ -126,7 +166,7 @@ public abstract class SslContextManager<P extends SslContextProvider> {
                                       boolean force,
                                       ContextInternal ctx) {
     Promise<P> promise;
-    ConfigKey k = new ConfigKey(options);
+    ProviderKey k = new ProviderKey(options, openSslEngine);
     synchronized (this) {
       if (closed) {
         return ctx.failedFuture("SslContextManager closed");
@@ -150,22 +190,22 @@ public abstract class SslContextManager<P extends SslContextProvider> {
     return promise.future();
   }
 
-  private static TrustOptions trustOptionsOf(SSLOptions sslOptions) {
+  private static TrustOptions trustOptionsOf(SSLOptions sslOptions, boolean openSsl) {
     if (sslOptions instanceof ClientSSLOptions) {
       ClientSSLOptions clientSSLOptions = (ClientSSLOptions) sslOptions;
       if (clientSSLOptions.isTrustAll()) {
-        return TrustAllOptions.INSTANCE;
+        return TrustAllOptions.instance(!clientSSLOptions.getHostnameVerificationAlgorithm().isEmpty(), openSsl);
       }
     }
     return sslOptions.getTrustOptions();
   }
 
   private Future<Config> buildConfig(SSLOptions sslOptions, boolean force, ContextInternal ctx) {
-    if (trustOptionsOf(sslOptions) == null && sslOptions.getKeyCertOptions() == null) {
+    if (trustOptionsOf(sslOptions, openSslEngine) == null && sslOptions.getKeyCertOptions() == null) {
       return ctx.succeededFuture(NULL_CONFIG);
     }
     Promise<Config> promise;
-    ConfigKey k = new ConfigKey(sslOptions);
+    ConfigKey k = new ConfigKey(sslOptions, openSslEngine);
     synchronized (this) {
       if (closed) {
         return ctx.failedFuture("SslContextManager closed");
@@ -191,7 +231,7 @@ public abstract class SslContextManager<P extends SslContextProvider> {
         keyManagerFactory = sslOptions.getKeyCertOptions().getKeyManagerFactory(ctx.owner());
         keyManagerFactoryMapper = sslOptions.getKeyCertOptions().keyManagerFactoryMapper(ctx.owner());
       }
-      TrustOptions trustOptions = trustOptionsOf(sslOptions);
+      TrustOptions trustOptions = trustOptionsOf(sslOptions, openSslEngine);
       if (trustOptions != null) {
         trustManagerFactory = trustOptions.getTrustManagerFactory(ctx.owner());
         trustManagerMapper = trustOptions.trustManagerMapper(ctx.owner());
@@ -227,15 +267,20 @@ public abstract class SslContextManager<P extends SslContextProvider> {
   }
 
   private final static class ConfigKey {
+
     private final KeyCertOptions keyCertOptions;
     private final TrustOptions trustOptions;
+    private final List<String> crlPaths;
     private final List<Buffer> crlValues;
-    public ConfigKey(SSLOptions options) {
-      this(options.getKeyCertOptions(), trustOptionsOf(options), options.getCrlValues());
-    }
-    public ConfigKey(KeyCertOptions keyCertOptions, TrustOptions trustOptions, List<Buffer> crlValues) {
-      this.keyCertOptions = keyCertOptions;
-      this.trustOptions = trustOptions;
+
+    public ConfigKey(SSLOptions options, boolean openSsl) {
+
+      List<Buffer> crlValues = options.getCrlValues();
+      List<String> crlPaths = options.getCrlPaths();
+
+      this.keyCertOptions = options.getKeyCertOptions();
+      this.trustOptions = trustOptionsOf(options, openSsl);
+      this.crlPaths = crlPaths != null ? new ArrayList<>(crlPaths) : null;
       this.crlValues = crlValues != null ? new ArrayList<>(crlValues) : null;
     }
 
@@ -246,7 +291,10 @@ public abstract class SslContextManager<P extends SslContextProvider> {
       }
       if (obj instanceof ConfigKey) {
         ConfigKey that = (ConfigKey) obj;
-        return Objects.equals(keyCertOptions, that.keyCertOptions) && Objects.equals(trustOptions, that.trustOptions) && Objects.equals(crlValues, that.crlValues);
+        return Objects.equals(keyCertOptions, that.keyCertOptions) &&
+          Objects.equals(trustOptions, that.trustOptions) &&
+          Objects.equals(crlPaths, that.crlPaths) &&
+          Objects.equals(crlValues, that.crlValues);
       }
       return false;
     }
@@ -255,6 +303,7 @@ public abstract class SslContextManager<P extends SslContextProvider> {
     public int hashCode() {
       int hashCode = Objects.hashCode(keyCertOptions);
       hashCode = 31 * hashCode + Objects.hashCode(trustOptions);
+      hashCode = 31 * hashCode + Objects.hashCode(crlPaths);
       hashCode = 31 * hashCode + Objects.hashCode(crlValues);
       return hashCode;
     }
@@ -272,6 +321,65 @@ public abstract class SslContextManager<P extends SslContextProvider> {
       this.keyManagerFactoryMapper = keyManagerFactoryMapper;
       this.trustManagerMapper = trustManagerMapper;
       this.crls = crls;
+    }
+  }
+
+  private final static class ProviderKey {
+
+    private final ConfigKey config;
+    private final String hostnameIdentificationAlgorithm;
+    private final ClientAuth clientAuth;
+    private final Set<String> enabledCipherSuites;
+    private final Set<String> enabledSecuredTransportProtocols;
+
+    public ProviderKey(SSLOptions options, boolean openSsl) {
+
+      String hostnameIdentificationAlgorithm;
+      ClientAuth clientAuth;
+      if (options instanceof ClientSSLOptions) {
+        hostnameIdentificationAlgorithm = ((ClientSSLOptions)options).getHostnameVerificationAlgorithm();
+        clientAuth = null;
+      } else if (options instanceof ServerSSLOptions) {
+        hostnameIdentificationAlgorithm = null;
+        clientAuth = ((ServerSSLOptions)options).getClientAuth();
+      } else {
+        hostnameIdentificationAlgorithm = null;
+        clientAuth = null;
+      }
+
+      this.config = new ConfigKey(options, openSsl);
+      this.hostnameIdentificationAlgorithm = hostnameIdentificationAlgorithm;
+      this.clientAuth = clientAuth;
+      Set<String> enabledCipherSuites = options.getEnabledCipherSuites();
+      Set<String> enabledSecuredTransportProtocols = options.getEnabledSecureTransportProtocols();
+      this.enabledCipherSuites = enabledCipherSuites != null ? new LinkedHashSet<>(enabledCipherSuites) : null;
+      this.enabledSecuredTransportProtocols = enabledSecuredTransportProtocols != null ? new LinkedHashSet<>(enabledSecuredTransportProtocols) : null;
+    }
+
+    @Override
+    public boolean equals(Object obj) {
+      if (obj == this) {
+        return true;
+      }
+      if (obj instanceof ProviderKey) {
+        ProviderKey that = (ProviderKey) obj;
+        return Objects.equals(config, that.config) &&
+          Objects.equals(hostnameIdentificationAlgorithm, that.hostnameIdentificationAlgorithm) &&
+          Objects.equals(clientAuth, that.clientAuth) &&
+          Objects.equals(enabledCipherSuites, that.enabledCipherSuites) &&
+          Objects.equals(enabledSecuredTransportProtocols, that.enabledSecuredTransportProtocols);
+      }
+      return false;
+    }
+
+    @Override
+    public int hashCode() {
+      int hashCode = Objects.hashCode(config);
+      hashCode = 31 * hashCode + Objects.hashCode(hostnameIdentificationAlgorithm);
+      hashCode = 31 * hashCode + Objects.hashCode(clientAuth);
+      hashCode = 31 * hashCode + Objects.hashCode(enabledCipherSuites);
+      hashCode = 31 * hashCode + Objects.hashCode(enabledSecuredTransportProtocols);
+      return hashCode;
     }
   }
 }

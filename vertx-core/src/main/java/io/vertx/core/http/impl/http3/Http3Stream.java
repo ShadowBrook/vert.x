@@ -11,6 +11,8 @@
 package io.vertx.core.http.impl.http3;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
+import io.netty.channel.socket.ChannelInputShutdownEvent;
 import io.netty.handler.codec.http2.EmptyHttp2Headers;
 import io.netty.handler.codec.http3.*;
 import io.netty.util.ReferenceCountUtil;
@@ -20,6 +22,12 @@ import io.vertx.core.MultiMap;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpFrame;
 import io.vertx.core.http.HttpVersion;
+import io.vertx.core.http.impl.ContentDecoderHandler;
+import io.vertx.core.internal.http.ContentDecoder;
+import io.vertx.core.internal.http.ContentEncoder;
+import io.vertx.core.internal.streams.WriteResult;
+import io.vertx.core.internal.streams.FailedWrite;
+import io.vertx.core.internal.http.FlowController;
 import io.vertx.core.http.impl.HttpFrameImpl;
 import io.vertx.core.http.impl.HttpUtils;
 import io.vertx.core.http.impl.headers.HttpHeaders;
@@ -27,13 +35,14 @@ import io.vertx.core.http.impl.headers.HttpResponseHeaders;
 import io.vertx.core.http.impl.observability.StreamObserver;
 import io.vertx.core.internal.ContextInternal;
 import io.vertx.core.internal.buffer.BufferInternal;
-import io.vertx.core.internal.quic.QuicStreamInternal;
+import io.vertx.core.internal.net.QuicStreamInternal;
+import io.vertx.core.net.QuicStream;
 import io.vertx.core.net.impl.VertxHandler;
 
 /**
  * @author <a href="mailto:julien@julienviet.com">Julien Viet</a>
  */
-public abstract class Http3Stream<S extends Http3Stream<S, C>, C extends Http3Connection> {
+public abstract class Http3Stream<S extends Http3Stream<S, C>, C extends Http3Connection> implements ContentEncoder, FlowController {
 
   // Uses HTTP/2 instance for the moment
   static final HttpResponseHeaders EMPTY = new HttpResponseHeaders(EmptyHttp2Headers.INSTANCE);
@@ -43,27 +52,30 @@ public abstract class Http3Stream<S extends Http3Stream<S, C>, C extends Http3Co
   final C connection;
   final QuicStreamInternal stream;
 
-  private boolean headReceived;
-  private boolean headWritten;
-  private boolean inboundReceived;
-  private boolean outboundReceived;
+  private boolean headersReceived;
+  private boolean headersSent;
+  HttpHeaders head;
+  private boolean trailersReceived;
+  private boolean trailersSent;
   private boolean reset;
-  private boolean aborted;
+  private boolean inputShutdown;
   private int bytesRead;
   private int bytesWritten;
   private Http3Headers headers;
   private Handler<MultiMap> trailersHandler;
-  private Handler<Buffer> dataHandler;
   private Handler<HttpFrame> unknownFrameHandler;
   private Handler<Long> resetHandler;
   private Handler<Void> closeHandler;
   private Handler<Throwable> exceptionHandler;
+
+  private final ContentDecoderHandler contentHandler;
 
   public Http3Stream(C connection, QuicStreamInternal stream, ContextInternal context, StreamObserver observer) {
     this.stream = stream;
     this.context = context;
     this.connection = connection;
     this.observer = observer;
+    this.contentHandler = new ContentDecoderHandler(context, this);
   }
 
   protected HttpHeaders headOf(Http3Headers headers) {
@@ -91,12 +103,9 @@ public abstract class Http3Stream<S extends Http3Stream<S, C>, C extends Http3Co
     }
   }
 
-  protected void handleData(Buffer buffer) {
-    bytesRead += buffer.length();
-    Handler<Buffer> handler = dataHandler;
-    if (handler != null) {
-      context.dispatch(buffer,  handler);
-    }
+  protected void handleData(ByteBuf buffer) {
+    bytesRead += buffer.readableBytes();
+    contentHandler.handle(buffer);
   }
 
   protected void handleReset(long code) {
@@ -106,37 +115,45 @@ public abstract class Http3Stream<S extends Http3Stream<S, C>, C extends Http3Co
     }
   }
 
+  protected final boolean isHeadersReceived() {
+    return headersReceived;
+  }
+
   protected void handleEnd() {
-    inboundReceived = true;
+    trailersReceived = true;
     if (observer != null) {
-      observer.observeInboundTrailers(bytesRead());
+      observer.observeInboundTrailers(bytesRead);
     }
-    Handler<MultiMap> handler = trailersHandler;
-    if (handler != null) {
+    Handler<MultiMap> trailHandler = trailersHandler;
+    if (trailHandler != null) {
       MultiMap trailers;
       if (headers != null) {
         trailers = new HttpHeaders(headers);
       } else {
         trailers = EMPTY;
       }
-      context.dispatch(trailers, handler);
+      context.dispatch(trailers, trailHandler);
     }
+    contentHandler.handleEnd();
   }
 
   protected void handleClose() {
-    if ((headWritten || headReceived) && (!outboundReceived || !inboundReceived) && observer != null) {
+    if ((headersSent || headersReceived) && (!trailersSent || !trailersReceived) && observer != null) {
       observer.observeReset();
     }
-    if (outboundReceived) {
-      if (aborted) {
+    if (trailersSent) {
+      if (reset) {
         handleException(HttpUtils.CONNECTION_CLOSED_EXCEPTION);
-      } else if (inboundReceived) {
+      } else if (trailersReceived) {
         //
       } else {
         //
       }
     } else {
       handleException(HttpUtils.CONNECTION_CLOSED_EXCEPTION);
+    }
+    if (!inputShutdown) {
+      contentHandler.handleClose(HttpUtils.CONNECTION_CLOSED_EXCEPTION);
     }
     Handler<Void> handler = closeHandler;
     if (handler != null) {
@@ -162,9 +179,9 @@ public abstract class Http3Stream<S extends Http3Stream<S, C>, C extends Http3Co
             case 0x01:
               // Headers frame
               Http3HeadersFrame http3HeadersFrame = (Http3HeadersFrame) http3Frame;
-              if (!headReceived) {
+              if (!headersReceived) {
                 HttpHeaders headers = headOf(http3HeadersFrame.headers());
-                headReceived = handleHead(headers);
+                headersReceived = handleHead(headers);
               } else {
                 headers = http3HeadersFrame.headers();
                 handleHeaders(http3HeadersFrame.headers());
@@ -174,8 +191,7 @@ public abstract class Http3Stream<S extends Http3Stream<S, C>, C extends Http3Co
               // Data frame
               Http3DataFrame http3DataFrame = (Http3DataFrame) http3Frame;
               content = http3DataFrame.content();
-              buffer = VertxHandler.copyBuffer(content);
-              handleData(BufferInternal.buffer(buffer));
+              handleData(content);
               break;
             default:
               if (http3Frame instanceof Http3UnknownFrame) {
@@ -197,8 +213,16 @@ public abstract class Http3Stream<S extends Http3Stream<S, C>, C extends Http3Co
       cancel();
       stream.close();
     });
+    stream.exceptionHandler(err -> {
+      handleException(err);
+    });
     stream.resetHandler(code -> {
       handleReset(code);
+    });
+    stream.eventHandler(event -> {
+      if (event == ChannelInputShutdownEvent.INSTANCE) {
+        inputShutdown = true;
+      }
     });
     stream.endHandler(v -> {
       handleEnd();
@@ -221,11 +245,6 @@ public abstract class Http3Stream<S extends Http3Stream<S, C>, C extends Http3Co
 
   public final S trailersHandler(Handler<MultiMap> handler) {
     this.trailersHandler = handler;
-    return (S)this;
-  }
-
-  public final S dataHandler(Handler<Buffer> handler) {
-    this.dataHandler = handler;
     return (S)this;
   }
 
@@ -268,75 +287,121 @@ public abstract class Http3Stream<S extends Http3Stream<S, C>, C extends Http3Co
     return (S)this;
   }
 
-  Future<Void> writeHeaders(HttpHeaders headers, Buffer chunk, boolean end) {
-    if (outboundReceived) {
-      throw new UnsupportedOperationException("handle me");
+  public final WriteResult end(MultiMap trailers) {
+    HttpHeaders head = this.head;
+    if (head != null) {
+      this.head = null;
+      writeHeaders(head, false);
+    }
+    return writeHeaders((HttpHeaders) trailers, true);
+  }
+
+  private WriteResult writeHeaders(HttpHeaders headers, boolean end) {
+    if (trailersSent) {
+      return new FailedWrite(context, "Stream already ended");
     }
     if (observer != null) {
       observer.observeOutboundHeaders(headers);
     }
-    headWritten = true;
+    headersSent = true;
     Http3HeadersFrame frame = new DefaultHttp3HeadersFrame((Http3Headers) headers.unwrap());
-    Future<Void> fut = stream.writeMessage(frame);
-    if (chunk != null) {
-      bytesWritten += chunk.length();
-      fut = stream.writeMessage(new DefaultHttp3DataFrame(((BufferInternal)chunk).getByteBuf()));
-    }
+    WriteResult fut = stream.writeMessage(frame);
     if (end) {
       if (observer != null) {
         observer.observeOutboundTrailers(bytesWritten);
       }
-      outboundReceived = true;
+      trailersSent = true;
       fut = stream.end();
     }
     return fut;
   }
 
-  public Future<Void> writeChunk(Buffer chunk, boolean end) {
-    if (outboundReceived) {
-      throw new UnsupportedOperationException("handle me");
-    }
-    Future<Void> fut;
-    if (chunk != null) {
-      bytesWritten += chunk.length();
-      fut = stream.writeMessage(new DefaultHttp3DataFrame(((BufferInternal)chunk).getByteBuf()));
-    } else {
-      fut = null;
-    }
-    if (end) {
-      outboundReceived = true;
-      fut = stream.end();
-      if (observer != null) {
-        observer.observeOutboundTrailers(bytesWritten);
+  public ContentEncoder contentEncoder() {
+    return this;
+  }
+
+  public WriteResult write(ByteBuf chunk) {
+    return write(chunk, false);
+  }
+
+  public WriteResult end(ByteBuf chunk) {
+    return write(chunk, true);
+  }
+
+  public WriteResult end() {
+    return write(null, true);
+  }
+
+  private WriteResult write(ByteBuf chunk, boolean end) {
+    boolean written = false;
+    try {
+      if (chunk == null && !end) {
+        return new FailedWrite(context, "A null chunk must end the stream");
+      }
+      HttpHeaders head = this.head;
+      if (head != null) {
+        this.head = null;
+        if (chunk == null || (!end && !chunk.isReadable())) {
+          return writeHeaders(head, end);
+        }
+        writeHeaders(head, false);
+      }
+      if (!headersSent) {
+        return new FailedWrite(context, "Headers must be sent before sending a message");
+      }
+      if (trailersSent) {
+        return new FailedWrite(context, "Stream already ended");
+      }
+      WriteResult fut;
+      if (chunk != null) {
+        bytesWritten += chunk.readableBytes();
+        fut = stream.writeMessage(new DefaultHttp3DataFrame(chunk));
+        written = true;
+      } else {
+        fut = null;
+      }
+      if (end) {
+        trailersSent = true;
+        fut = stream.end();
+        if (observer != null) {
+          observer.observeOutboundTrailers(bytesWritten);
+        }
+      }
+      return fut;
+    } finally {
+      if (!written) {
+        ReferenceCountUtil.release(chunk);
       }
     }
-    return fut;
   }
 
   public Future<Boolean> cancel() {
-    if (outboundReceived) {
-      // Check inbound
-      if (!aborted) {
-        aborted = true;
-        return stream.abort(Http3ErrorCode.H3_REQUEST_CANCELLED.code()).map(true);
-      }
-    } else {
-      reset = true;
-      return stream.reset(Http3ErrorCode.H3_REQUEST_CANCELLED.code()).map(true);
-    }
-    return context.succeededFuture(false);
+    return writeReset(Http3ErrorCode.H3_REQUEST_CANCELLED.code()).map(true);
   }
 
   public Future<Void> writeReset(long code) {
-    if (outboundReceived) {
+    if (trailersSent && trailersReceived) {
       return context.failedFuture("Stream already ended");
     }
     if (reset) {
       return context.failedFuture("Stream already reset");
     }
     reset = true;
-    // Should we call the exception handler ????
-    return stream.reset((int)code);
+    Future<Void> fut;
+    if (trailersSent) {
+      // Nothing left to reset: abort the response delivery
+      fut = stream.abort((int)code);
+    } else {
+      fut = stream.reset((int)code);
+      if (!headersSent && !headersReceived) {
+        // Nothing was exchanged on the stream: abort the inbound side and close the stream
+        // since no peer reset will close it
+        stream.abort((int)code);
+        stream.shutdownHandler(null);
+        stream.close();
+      }
+    }
+    return fut;
   }
 
   public final Object metric() {
@@ -351,15 +416,19 @@ public abstract class Http3Stream<S extends Http3Stream<S, C>, C extends Http3Co
     return stream.id();
   }
 
-  public final long bytesWritten() {
-    return bytesWritten;
-  }
-
-  public final long bytesRead() {
-    return bytesRead;
-  }
-
   public final ContextInternal context() {
     return context;
+  }
+
+  public final ByteBufAllocator allocator() {
+    return stream.channelHandlerContext().alloc();
+  }
+
+  public QuicStream quicStream() {
+    return stream;
+  }
+
+  public <T> Future<T> contentDecoder(ContentDecoder<T> decoder) {
+    return contentHandler.replace(decoder);
   }
 }

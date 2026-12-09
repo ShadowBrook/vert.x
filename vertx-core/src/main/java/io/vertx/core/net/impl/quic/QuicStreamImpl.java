@@ -20,8 +20,10 @@ import io.vertx.core.Future;
 import io.vertx.core.Handler;
 import io.vertx.core.internal.ContextInternal;
 import io.vertx.core.internal.PromiseInternal;
-import io.vertx.core.internal.quic.QuicStreamInternal;
-import io.vertx.core.net.impl.MessageWrite;
+import io.vertx.core.internal.net.QuicStreamInternal;
+import io.vertx.core.internal.streams.FailedWrite;
+import io.vertx.core.internal.streams.WritePromise;
+import io.vertx.core.internal.streams.WriteResult;
 import io.vertx.core.net.impl.StreamChannelBase;
 import io.vertx.core.net.QuicConnection;
 import io.vertx.core.net.QuicStream;
@@ -38,7 +40,6 @@ public class QuicStreamImpl extends StreamChannelBase<QuicStreamImpl> implements
   private final NetworkMetrics<?> streamMetrics;
   private final boolean bidirectional;
   private final boolean localCreated;
-  private boolean resetReceived;
   private Handler<Long> resetHandler;
   private Handler<IdleStateEvent> idleHandler;
 
@@ -91,11 +92,11 @@ public class QuicStreamImpl extends StreamChannelBase<QuicStreamImpl> implements
   }
 
   @Override
-  public Future<Void> writeMessage(Object message) {
+  public WriteResult writeMessage(Object message) {
     if (bidirectional || localCreated) {
       return super.writeMessage(message);
     } else {
-      return context.failedFuture("Unidirectional stream created by the remote endpoint cannot be written to");
+      return new FailedWrite(context, "Unidirectional stream created by the remote endpoint cannot be written to");
     }
   }
 
@@ -109,27 +110,16 @@ public class QuicStreamImpl extends StreamChannelBase<QuicStreamImpl> implements
   }
 
   @Override
-  public Future<Void> end() {
-    PromiseInternal<Void> promise = context.promise();
-    writeToChannel(new MessageWrite() {
+  public WriteResult end() {
+    WritePromise write = new WritePromise(context) {
       @Override
       public void write() {
-        ChannelFuture shutdownPromise;
-        if (resetReceived) {
-          // Work-around to close the channel: Netty does not (yet) record track of the reset and will
-          // not close the channel, that is the channel state does not reflect the actual QUIC stream state
-          shutdownPromise = channel.close();
-        } else {
-          shutdownPromise = channel.shutdownOutput();
-        }
-        shutdownPromise.addListener(promise);
+        ChannelFuture shutdownPromise = channel.shutdownOutput();
+        shutdownPromise.addListener(this);
       }
-      @Override
-      public void cancel(Throwable cause) {
-        promise.fail(cause);
-      }
-    });
-    return promise.future();
+    };
+    writeToChannel(write);
+    return write;
   }
 
   @Override
@@ -144,10 +134,9 @@ public class QuicStreamImpl extends StreamChannelBase<QuicStreamImpl> implements
 
   @Override
   protected void handleEvent(Object event) {
+    super.handleEvent(event);
     if (event == ChannelInputShutdownEvent.INSTANCE) {
       handleEnded();
-    } else {
-      super.handleEvent(event);
     }
   }
 
@@ -157,7 +146,6 @@ public class QuicStreamImpl extends StreamChannelBase<QuicStreamImpl> implements
       QuicException quicException = (QuicException) t;
       if (quicException instanceof QuicStreamResetException) {
         QuicStreamResetException reset = (QuicStreamResetException)quicException;
-        resetReceived = true;
         Handler<Long> handler = resetHandler;
         if (handler != null) {
           context.emit(reset.applicationProtocolCode(), handler);

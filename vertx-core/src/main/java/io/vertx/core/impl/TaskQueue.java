@@ -18,6 +18,7 @@ import java.util.*;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 
 /**
  * A task queue that always run all tasks in order. The executor to run the tasks is passed
@@ -241,7 +242,7 @@ public class TaskQueue {
 
   private class ContinuationTask extends CountDownLatch implements Task, WorkerExecutor.Execution {
 
-    private static final int ST_CREATED = 0, ST_SUSPENDED = 1, ST_RESUMED = 2;
+    private static final int ST_CREATED = 0, ST_SUSPENDED = 1, ST_DONE = 2;
 
     private final ExecuteTask task;
     private final Thread thread;
@@ -258,27 +259,43 @@ public class TaskQueue {
     }
 
     @Override
-    public void resume() {
-      resume(() -> {});
+    public boolean resume() {
+      return resume(() -> {});
     }
 
     @Override
-    public void resume(Runnable callback) {
+    public boolean resume(Runnable callback) {
+      return tryTerminate(callback);
+    }
+
+    /**
+     * Try to transition the continuation to the done state, making the suspended thread the
+     * queue owner again: immediately when the queue is idle, otherwise by scheduling the
+     * hand-off at the head of the queue, signalled by the continuation latch after the
+     * ownership transfer.
+     *
+     * @param callback executed on the hand-off, before the latch is signalled
+     * @return whether this call performed the transition
+     */
+    private boolean tryTerminate(Runnable callback) {
       synchronized (tasks) {
         if (closed) {
-          return;
+          return false;
         }
         switch (status) {
           case ST_SUSPENDED:
             boolean removed = continuations.remove(this);
             assert removed;
             latch = () -> {
-              callback.run();
-              countDown();
+              try {
+                callback.run();
+              } finally {
+                countDown();
+              }
             };
             if (currentExecutor != null) {
               tasks.addFirst(this);
-              return;
+              return true;
             }
             currentExecutor = executor;
             currentThread = thread;
@@ -291,12 +308,78 @@ public class TaskQueue {
             assert currentTask == task;
             latch = callback;
             break;
+          case ST_DONE:
+            return false;
           default:
             throw new IllegalStateException();
         }
-        status = ST_RESUMED;
+        status = ST_DONE;
       }
       latch.run();
+      return true;
+    }
+
+    @Override
+    public void await() throws InterruptedException {
+      boolean resumed = false;
+      try {
+        super.await();
+        resumed = true;
+      } finally {
+        if (!resumed) {
+          cleanup();
+        }
+      }
+    }
+
+    @Override
+    public boolean await(long timeout, TimeUnit unit) throws InterruptedException {
+      boolean resumed = false;
+      try {
+        resumed = super.await(timeout, unit);
+      } finally {
+        if (!resumed) {
+          resumed = cleanup();
+        }
+      }
+      return resumed;
+    }
+
+    /**
+     * Resume the continuation on behalf of the awaiting thread, which leaves the wait owning
+     * the queue, parking until the hand-off when the queue is busy. An interrupt during that
+     * wait is preserved as the thread interrupt status.
+     *
+     * @return whether a concurrent resume won the transition before this thread could
+     */
+    private boolean cleanup() {
+      boolean resumed = !tryTerminate(() -> {});
+      if (resumed) {
+        synchronized (tasks) {
+          if (closed) {
+            return false;
+          }
+        }
+      }
+      boolean interrupted = false;
+      for (;;) {
+        try {
+          // Wait for the ownership hand-off
+          super.await();
+          break;
+        } catch (InterruptedException e) {
+          interrupted = true;
+          synchronized (tasks) {
+            if (closed) {
+              break;
+            }
+          }
+        }
+      }
+      if (interrupted) {
+        Thread.currentThread().interrupt();
+      }
+      return resumed;
     }
 
     @Override
@@ -320,7 +403,7 @@ public class TaskQueue {
           throw new IllegalStateException();
         }
         switch (status) {
-          case ST_RESUMED:
+          case ST_DONE:
             countDown();
             return false;
           case ST_SUSPENDED:

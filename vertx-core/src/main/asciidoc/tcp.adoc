@@ -253,6 +253,11 @@ The simplest way to create a TCP client, using all default options is as follows
 {@link examples.TcpExamples#defaultTcpClient}
 ----
 
+IMPORTANT: Keep a reference to the client for as long as you use it. A client that is no longer referenced is
+shut down when it is garbage collected, as if {@link io.vertx.core.net.NetClient#shutdown()} had been called (see
+<<_tcp_graceful_shut_down>>): sockets without a shutdown handler are closed immediately. Typically you store the client
+in a field of the verticle or of the component that uses it, instead of creating it inline in the code that connects.
+
 === Configuring a TCP client
 
 If you don't want the default, a client can be configured by passing in a {@link io.vertx.core.net.TcpClientConfig}
@@ -500,16 +505,29 @@ implement certificate rotation).
 
 When the update succeeds the new SSL configuration is used, otherwise the previous configuration is preserved.
 
+NOTE: Only the SSL context configuration (key/certificate, trust, CRLs, cipher suites, TLS protocol versions,
+client authentication) is recomputed when `updateSSLOptions` is called. Other properties such as the SSL engine,
+key exchange groups, PQC enforcement policy, SNI, SSL handshake timeout, and ALPN are determined at startup and
+are not affected by this method.
+
 NOTE: The options object is compared (using `equals`) against the existing options to prevent an update when the objects
 are equals since loading options can be costly. When object are equals, you can use the `force` parameter to force
 the update.
 
 === Using a proxy for client connections
 
-The {@link io.vertx.core.net.NetClient} supports either an HTTP/1.x _CONNECT_, _SOCKS4a_ or _SOCKS5_ proxy.
+The {@link io.vertx.core.net.NetClient} supports either an HTTP/1.x _CONNECT_, an HTTPS (HTTP _CONNECT_ over SSL/TLS),
+_SOCKS4a_ or _SOCKS5_ proxy.
 
 The proxy can be configured in the {@link io.vertx.core.net.TcpClientConfig} by setting a
 {@link io.vertx.core.net.ProxyOptions} object containing proxy type, hostname, port and optionally username and password.
+
+To reach the proxy itself over SSL/TLS, use the {@link io.vertx.core.net.ProxyType#HTTPS} proxy type and configure the
+SSL options for the proxy connection with {@link io.vertx.core.net.ProxyOptions#setSslOptions(io.vertx.core.net.ClientSSLOptions)}.
+These options (trust store, optional client certificate, hostname verification) apply to the connection to the proxy and
+are independent of the options used for the target server. Hostname verification of the proxy certificate is enabled by
+default. Note that {@link io.vertx.core.net.ProxyType#HTTPS} denotes a proxy that is itself reached over SSL/TLS, which is
+distinct from the `https_proxy` environment-variable convention of a proxy used for `https` traffic.
 
 Here's an example:
 

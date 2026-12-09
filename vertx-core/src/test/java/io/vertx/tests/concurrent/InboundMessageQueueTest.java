@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntConsumer;
 
@@ -93,7 +94,7 @@ public abstract class InboundMessageQueueTest extends VertxTestBase {
       int count = 0;
       boolean drain = false;
       while (writable) {
-        drain |= add(sequence.getAndIncrement());
+        drain |= add0(sequence.getAndIncrement());
         count++;
       }
       size += count;
@@ -105,7 +106,7 @@ public abstract class InboundMessageQueueTest extends VertxTestBase {
 
     final boolean emit() {
       size++;
-      write(sequence.getAndIncrement());
+      add(sequence.getAndIncrement());
       return writable;
     }
 
@@ -113,7 +114,7 @@ public abstract class InboundMessageQueueTest extends VertxTestBase {
       size += count;
       boolean drain = false;
       for (int i = 0; i < count; i++) {
-        drain |= add(sequence.getAndIncrement());
+        drain |= add0(sequence.getAndIncrement());
       }
       if (drain) {
         drain();
@@ -166,6 +167,18 @@ public abstract class InboundMessageQueueTest extends VertxTestBase {
 
   protected final void consumerTask(Runnable task) {
     context.runOnContext(v -> task.run());
+  }
+
+  protected final void awaitConsumer() {
+    if (Thread.currentThread() != consumerThread) {
+      CountDownLatch latch = new CountDownLatch(1);
+      consumerTask(latch::countDown);
+      try {
+        awaitLatch(latch);
+      } catch (InterruptedException e) {
+        fail(e);
+      }
+    }
   }
 
   protected final TestChannel buffer(IntConsumer consumer) {
@@ -336,7 +349,8 @@ public abstract class InboundMessageQueueTest extends VertxTestBase {
       assertEquals(0, events.get());
       assertTrue(queue.emit());
       assertEquals(0, reads.get());
-      waitUntilEquals(1, events::get);
+      awaitConsumer();
+      assertEquals(1, events.get());
       assertTrue(queue.emit());
       assertEquals(0, reads.get());
       assertEquals(1, events.get());
@@ -361,7 +375,8 @@ public abstract class InboundMessageQueueTest extends VertxTestBase {
       queue.pause();
       queue.fetch(1);
       assertTrue(queue.emit());
-      assertWaitUntil(() -> emitted.get() == 1);
+      awaitConsumer();
+      assertEquals(1, emitted.get());
       assertTrue(queue.emit());
       assertFalse(queue.emit());
       testComplete();
@@ -505,12 +520,61 @@ public abstract class InboundMessageQueueTest extends VertxTestBase {
   }
 
   @Test
+  public void testHandlePauseNotCalledTwice() {
+    AtomicInteger pauseCount = new AtomicInteger();
+    queue = new TestChannel(elt -> {
+      producerTask(() -> {
+        queue.emit();
+        assertEquals(1, pauseCount.get());
+        testComplete();
+      });
+    }, 2, 4) {
+      @Override
+      protected void handlePause() {
+        pauseCount.incrementAndGet();
+        super.handlePause();
+      }
+    };
+    producerTask(() -> {
+      queue.pause();
+      queue.fill();
+      assertEquals(1, pauseCount.get());
+      queue.fetch(1);
+    });
+    await();
+  }
+
+  @Test
+  public void testCloseProducerResumes() {
+    AtomicInteger resumed = new AtomicInteger();
+    queue = new TestChannel(elt -> {
+    }, 4, 4) {
+      @Override
+      protected void handleResume() {
+        super.handleResume();
+        resumed.incrementAndGet();
+      }
+    };
+    producerTask(() -> {
+      queue.pause();
+      queue.fill();
+      assertFalse(queue.isWritable());
+      assertEquals(0, resumed.get());
+      queue.closeProducer();
+      assertTrue(queue.isWritable());
+      assertEquals(1, resumed.get());
+      testComplete();
+    });
+    await();
+  }
+
+  @Test
   public void testClose() {
     List<Integer> emitted = Collections.synchronizedList(new ArrayList<>());
     List<Integer> disposed = Collections.synchronizedList(new ArrayList<>());
     queue = new TestChannel(emitted::add, 1, 1) {
       @Override
-      protected void handleDispose(Integer msg) {
+      protected void handleRelease(Integer msg) {
         disposed.add(msg);
       }
     };
@@ -524,8 +588,138 @@ public abstract class InboundMessageQueueTest extends VertxTestBase {
         assertEquals(Collections.emptyList(), emitted);
         assertEquals(Arrays.asList(0, 1, 2, 3, 4), disposed);
         producerTask(() -> {
-          queue.write(5);
+          queue.add(5);
           testComplete();
+        });
+      });
+    });
+    await();
+  }
+
+  @Test
+  public void testReleaseMessages() {
+    List<Integer> emitted = Collections.synchronizedList(new ArrayList<>());
+    queue = new TestChannel(emitted::add) {
+      @Override
+      protected Integer releaseMessage(Integer message) {
+        return -message;
+      }
+    };
+
+    producerTask(() -> {
+      queue.pause();
+      queue.emit(5);
+      queue.closeProducer();
+      consumerTask(() -> {
+        queue.closeConsumer();
+        assertEquals(Collections.emptyList(), emitted);
+        queue.resume();
+        consumerTask(() -> {
+          assertEquals(Arrays.asList(0, -1, -2, -3, -4), emitted);
+          testComplete();
+        });
+      });
+    });
+
+    await();
+  }
+
+  @Test
+  public void testFetchReleasedMessages() {
+    List<Integer> emitted = Collections.synchronizedList(new ArrayList<>());
+    queue = new TestChannel(emitted::add) {
+      @Override
+      protected Integer releaseMessage(Integer message) {
+        return -message;
+      }
+    };
+
+    producerTask(() -> {
+      queue.pause();
+      queue.emit(3);
+      queue.closeProducer();
+      consumerTask(() -> {
+        queue.closeConsumer();
+        assertEquals(Collections.emptyList(), emitted);
+        queue.fetch(1);
+        consumerTask(() -> {
+          assertEquals(Collections.singletonList(0), emitted);
+          queue.fetch(1);
+          consumerTask(() -> {
+            assertEquals(Arrays.asList(0, -1), emitted);
+            queue.fetch(1);
+            consumerTask(() -> {
+              assertEquals(Arrays.asList(0, -1, -2), emitted);
+              testComplete();
+            });
+          });
+        });
+      });
+    });
+    await();
+  }
+
+  @Test
+  public void testFetchReleasedMessagesInHandler() {
+    List<Integer> emitted = Collections.synchronizedList(new ArrayList<>());
+    queue = new TestChannel(msg -> {
+      emitted.add(msg);
+      if (msg < 4) {
+        queue.fetch(1);
+      }
+    }) {
+      @Override
+      protected Integer releaseMessage(Integer message) {
+        return -message;
+      }
+    };
+
+    producerTask(() -> {
+      queue.pause();
+      queue.emit(5);
+      queue.closeProducer();
+      consumerTask(() -> {
+        queue.closeConsumer();
+        assertEquals(Collections.emptyList(), emitted);
+        queue.fetch(1);
+        consumerTask(() -> {
+          assertEquals(Arrays.asList(0, -1, -2, -3, -4), emitted);
+          testComplete();
+        });
+      });
+    });
+    await();
+  }
+
+  @Test
+  public void testTailPauseAndResume() {
+    List<Integer> emitted = Collections.synchronizedList(new ArrayList<>());
+    queue = new TestChannel(msg -> {
+      emitted.add(msg);
+      if (msg == -1) {
+        queue.pause();
+      }
+    }) {
+      @Override
+      protected Integer releaseMessage(Integer message) {
+        return -message;
+      }
+    };
+
+    producerTask(() -> {
+      queue.pause();
+      queue.emit(5);
+      queue.closeProducer();
+      consumerTask(() -> {
+        queue.closeConsumer();
+        queue.resume();
+        consumerTask(() -> {
+          assertEquals(Arrays.asList(0, -1), emitted);
+          queue.resume();
+          consumerTask(() -> {
+            assertEquals(Arrays.asList(0, -1, -2, -3, -4), emitted);
+            testComplete();
+          });
         });
       });
     });

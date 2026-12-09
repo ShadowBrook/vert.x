@@ -12,12 +12,12 @@
 package io.vertx.core;
 
 import io.vertx.codegen.annotations.GenIgnore;
-import io.vertx.core.impl.WorkerExecutor;
-import io.vertx.core.internal.ContextInternal;
 import io.vertx.core.impl.Utils;
+import io.vertx.core.impl.WorkerExecutor;
 import io.vertx.core.impl.future.CompositeFutureImpl;
 import io.vertx.core.impl.future.FailedFuture;
 import io.vertx.core.impl.future.SucceededFuture;
+import io.vertx.core.internal.ContextInternal;
 
 import java.time.Duration;
 import java.util.List;
@@ -623,6 +623,22 @@ public interface Future<T> extends AsyncResult<T> {
   Future<T> expecting(Expectation<? super T> expectation);
 
   /**
+   * Like {@link #andThen(Handler)}, the {@code handler} is only called with the result of this future when it succeeds:
+   * when the {@code handler} throws, the returned future is failed with the thrown exception, otherwise the future is
+   * completed with the same result. A failure of this future is propagated without calling the {@code handler}.
+   *
+   * @param handler the handler called with the result
+   * @return a future succeeded with the result or failed with the exception thrown by the {@code handler}
+   */
+  default Future<T> peek(Handler<? super T> handler) {
+    return andThen((value, err) -> {
+      if (err == null) {
+        handler.handle(value);
+      }
+    });
+  }
+
+  /**
    * Returns a future succeeded or failed with the outcome of this future when it happens before the timeout fires. When
    * the timeout fires before, the future is failed with a {@link java.util.concurrent.TimeoutException}, guaranteeing
    * the returned future to complete within the specified {@code delay}.
@@ -707,6 +723,9 @@ public interface Future<T> extends AsyncResult<T> {
   }
 
   private CountDownLatch trySuspend() {
+    if (isComplete()) {
+      return null;
+    }
     io.vertx.core.impl.WorkerExecutor executor = io.vertx.core.impl.WorkerExecutor.unwrapWorkerExecutor();
     CountDownLatch latch;
     if (executor != null) {
@@ -733,18 +752,12 @@ public interface Future<T> extends AsyncResult<T> {
   }
 
   /**
-   * Park the current thread until the {@code future} is completed, when the future
-   * is completed the thread is un-parked and
+   * If this {@link Future} is already completed or failed, then this method immediately returns the result or throws the failure, respectively.
+   * <p>
+   * Otherwise, the current thread is parked until this {@link Future} is completed or failed.
    *
-   * <ul>
-   *   <li>the result value is returned when the future was completed with a result</li>
-   *   <li>otherwise, the failure is thrown</li>
-   * </ul>
-   *
-   * This method must be called from a vertx virtual thread or a non vertx thread.
-   *
-   * @return the result
-   * @throws IllegalStateException when called from a vertx event-loop or worker thread
+   * @return the result when this {@link Future} is completed
+   * @throws IllegalStateException when the current thread must be parked and this method is called from a Vert.x event-loop or worker thread.
    */
   default T await() {
     CountDownLatch continuation = trySuspend();
@@ -763,9 +776,9 @@ public interface Future<T> extends AsyncResult<T> {
    * Like {@link #await()} but with a timeout.
    *
    * @param timeout the timeout
-   * @return the result
+   * @return the result when this {@link Future} is completed
    * @throws TimeoutException when the timeout fires before the future completes
-   * @throws IllegalStateException when called from a vertx event-loop or worker thread
+   * @throws IllegalStateException when the current thread must be parked and this method is called from a Vert.x event-loop or worker thread.
    */
   @GenIgnore(GenIgnore.PERMITTED_TYPE)
   default T await(Duration timeout) throws TimeoutException {
@@ -777,9 +790,9 @@ public interface Future<T> extends AsyncResult<T> {
    *
    * @param timeout the timeout
    * @param unit the timeout unit
-   * @return the result
+   * @return the result when this {@link Future} is completed
    * @throws TimeoutException when the timeout fires before the future completes
-   * @throws IllegalStateException when called from a vertx event-loop or worker thread
+   * @throws IllegalStateException when the current thread must be parked and this method is called from a Vert.x event-loop or worker thread.
    */
   default T await(long timeout, TimeUnit unit) throws TimeoutException {
     if (unit == null) {

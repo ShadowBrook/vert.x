@@ -51,6 +51,13 @@ import java.util.Set;
  * completion of the request, or {@link #reset()} for erroneous completion of the request, so you can only call one of
  * the three methods as the last step in dealing with your response, but you must call one of the three methods.
  * </p>
+ * <h3>Threading</h3>
+ * A response is bound to the Vert.x context that handles the request, and it is meant to be used from the thread of
+ * this context: the response handlers are called on this thread, and so should be the calls made to the response.
+ * <p>
+ * The response is not thread safe and does not synchronize its state. When the response is used from another thread,
+ * e.g. from a non Vert.x thread, the application is responsible for coordinating this thread with the thread of the
+ * context. The behavior of a call made without such coordination is undefined.
  *
  * @author <a href="http://tfox.org">Tim Fox</a>
  */
@@ -155,13 +162,21 @@ public interface HttpServerResponse extends WriteStream<Buffer> {
   HttpServerResponse putHeader(CharSequence name, Iterable<CharSequence> values);
 
   /**
+   * Returns the HTTP trailers of this response, the map is created on the first call.
+   *
+   * <p> Calling this method commits the response to sending trailers when it ends: for HTTP/2 and HTTP/3 the
+   * stream is ended by a trailers frame instead of the last data frame, even when no trailer has been added.
+   * Do not call this method unless trailers are actually written.
+   *
    * @return The HTTP trailers
    */
   @CacheReturn
   MultiMap trailers();
 
   /**
-   * Put an HTTP trailer
+   * Put an HTTP trailer.
+   *
+   * <p> Like {@link #trailers()}, this commits the response to sending trailers when it ends.
    *
    * @param name  the trailer name
    * @param value  the trailer value
@@ -192,13 +207,9 @@ public interface HttpServerResponse extends WriteStream<Buffer> {
   HttpServerResponse putTrailer(CharSequence name, Iterable<CharSequence> value);
 
   /**
-   * Set a close handler for the response, this is called when the underlying connection is closed and the response
-   * was still using the connection.
-   * <p>
-   * For HTTP/1.x it is called when the connection is closed before {@code end()} is called, therefore it is not
-   * guaranteed to be called.
-   * <p>
-   * For HTTP/2 it is called when the related stream is closed, and therefore it will be always be called.
+   * Set a close handler for the response, this is called once when the request/response exchange is closed: either
+   * when the request has been fully received and the response fully sent, or when the underlying connection or stream
+   * is closed before.
    *
    * @param handler  the handler
    * @return a reference to this, so the API can be used fluently
@@ -505,7 +516,7 @@ public interface HttpServerResponse extends WriteStream<Buffer> {
   boolean ended();
 
   /**
-   * @return has the underlying TCP connection corresponding to the request already been closed?
+   * @return has the request/response exchange already been closed?
    */
   boolean closed();
 
@@ -595,25 +606,26 @@ public interface HttpServerResponse extends WriteStream<Buffer> {
   }
 
   /**
-   * Reset this response:
+   * Reset this response, terminating the stream with the error {@code code}:
    * <p/>
    * <ul>
-   *   <li>for HTTP/2, send an HTTP/2 reset frame with the specified error {@code code}</li>
-   *   <li>for HTTP/1.x, close the connection when the current response has not yet been sent</li>
+   *   <li>for HTTP/1.x, this closes the connection when the current response has not yet been sent</li>
+   *   <li>for HTTP/2, this sends a reset frame with the specified error {@code code}</li>
+   *   <li>for HTTP/3, this cancels the response: the sending part of the underlying QUIC stream is reset with the
+   *   specified error {@code code}, or the request delivery is aborted when the response has already been fully sent</li>
    * </ul>
-   * <p/>
-   * When the response has already been sent nothing happens and {@code false} is returned as indicator.
    * <p>
    * This is a terminal action, like {@link #end()} and {@link #sendFile(String)}, so you can only call one of the three
    * methods as the last step in dealing with your response.
    * </p>
    * <p>
-   * Stream reset should be avoided because the implementation works partially for HTTP/3 and reset error codes depends on
-   * the version of the protocol, {@link #cancel()} should be used instead.
+   * Stream reset should be avoided, unless a protocol specific error code must be sent (e.g. an HTTP/2 error code),
+   * because the error {@code code} depends on the protocol in use and is not even carried by HTTP/1.x,
+   * {@link #cancel()} should be used instead as it performs a reset with the standard cancel code of the protocol.
    * </p>
    *
    * @param code the error code
-   * @return {@code true} when reset has been performed
+   * @return a future completed when the reset has been performed, failed when the stream was already reset or ended
    */
   Future<Void> reset(long code);
 
@@ -752,9 +764,17 @@ public interface HttpServerResponse extends WriteStream<Buffer> {
    * <p>For HTTP/1.x this sets an {@link HttpHeaders#ALT_SVC} header, otherwise it writes a
    * <a href="https://datatracker.ietf.org/doc/html/rfc7838#section-7.2">custom frame</a>.</p>
    *
+   * <p>The advertisement should be made before the response head is written, i.e. before any write of the response.
+   * Before the head is written, only one advertisement can be made. HTTP/1.x cannot make an advertisement once the
+   * head is written, HTTP/2 can.</p>
+   *
    * <p>Example usage: {@code response.writeAltSvc("h3=\":443\"")}</p>
    *
    * @param advertisement the advertisement
+   * @return a future completed when the advertisement has been written, when the response head is not written yet
+   *         this happens after the response head is written
+   * @throws IllegalStateException when the response head has not been written yet and an advertisement has already
+   *         been made, or for HTTP/1.x when the response head has already been written
    */
   Future<Void> writeAltSvc(String advertisement);
 }

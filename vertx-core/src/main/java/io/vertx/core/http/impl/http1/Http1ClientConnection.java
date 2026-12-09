@@ -12,6 +12,7 @@
 package io.vertx.core.http.impl.http1;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.*;
 import io.netty.handler.codec.DecoderResult;
@@ -45,14 +46,19 @@ import io.vertx.core.http.impl.headers.Http1xHeaders;
 import io.vertx.core.http.impl.websocket.WebSocketConnectionImpl;
 import io.vertx.core.http.impl.websocket.WebSocketHandshakeInboundHandler;
 import io.vertx.core.http.impl.websocket.WebSocketImpl;
+import io.vertx.core.impl.buffer.VertxByteBufAllocator;
 import io.vertx.core.internal.ContextInternal;
+import io.vertx.core.internal.streams.WriteResult;
 import io.vertx.core.internal.PromiseInternal;
-import io.vertx.core.internal.buffer.BufferInternal;
 import io.vertx.core.internal.concurrent.InboundMessageQueue;
+import io.vertx.core.http.impl.ContentDecoderHandler;
+import io.vertx.core.internal.http.ContentDecoder;
+import io.vertx.core.internal.http.ContentEncoder;
+import io.vertx.core.internal.http.FlowController;
 import io.vertx.core.internal.net.NetSocketInternal;
 import io.vertx.core.net.HostAndPort;
 import io.vertx.core.net.SocketAddress;
-import io.vertx.core.net.impl.MessageWrite;
+import io.vertx.core.internal.streams.WritePromise;
 import io.vertx.core.net.impl.tcp.NetSocketImpl;
 import io.vertx.core.net.impl.VertxHandler;
 import io.vertx.core.spi.metrics.ClientMetrics;
@@ -71,6 +77,7 @@ import java.util.function.BiConsumer;
 
 import static io.netty.handler.codec.http.websocketx.WebSocketVersion.*;
 import static io.vertx.core.http.HttpHeaders.*;
+import static io.vertx.core.http.impl.HttpUtils.END_OF_STREAM_2;
 
 /**
  * @author <a href="http://tfox.org">Tim Fox</a>
@@ -92,6 +99,7 @@ public class Http1ClientConnection extends Http1Connection implements io.vertx.c
 
   private final Deque<Stream> pending;
   private final Deque<Stream> inflight;
+  private Stream current;
   private boolean closed;
   private boolean evicted;
 
@@ -149,6 +157,13 @@ public class Http1ClientConnection extends Http1Connection implements io.vertx.c
   }
 
   @Override
+  public boolean isSsl() {
+    // Report the origin ssl, not the pipeline: in forward-proxy mode the TLS leg to an HTTPS proxy is
+    // itself the pipeline "ssl" handler.
+    return ssl;
+  }
+
+  @Override
   public io.vertx.core.http.impl.HttpClientConnection evictionHandler(Handler<Void> handler) {
     evictionHandler = handler;
     return this;
@@ -179,7 +194,7 @@ public class Http1ClientConnection extends Http1Connection implements io.vertx.c
 
   @Override
   public synchronized long activeStreams() {
-    return (pending.isEmpty() && inflight.isEmpty()) ? 0 : 1;
+    return (pending.isEmpty() && current == null && inflight.isEmpty()) ? 0 : 1;
   }
 
   /**
@@ -204,7 +219,15 @@ public class Http1ClientConnection extends Http1Connection implements io.vertx.c
     boolean chunked,
     ByteBuf buf,
     boolean end) {
-    HttpRequest request = new DefaultHttpRequest(HttpUtils.toNettyHttpVersion(version), method.toNetty(), uri, false);
+    HttpRequest request = new DefaultHttpRequest(
+      HttpUtils.toNettyHttpVersion(version),
+      method.toNetty(),
+      uri,
+      DefaultHttpHeadersFactory
+        .headersFactory()
+        .withValidation(false)
+        .newHeaders(),
+      false);
     HttpHeaders headers = request.headers();
     if (headerMap != null) {
       for (Map.Entry<String, String> header : headerMap) {
@@ -266,14 +289,19 @@ public class Http1ClientConnection extends Http1Connection implements io.vertx.c
   private static boolean isZstdAvailable() {
     return Zstd.isAvailable();
   }
-  private void beginRequest(Stream stream, io.vertx.core.http.impl.HttpRequestHead request, boolean chunked, ByteBuf buf, boolean end, boolean connect, Promise<Void> promise) {
+
+  private void beginRequest(Stream stream, io.vertx.core.http.impl.HttpRequestHead request, ByteBuf buf, boolean end, Promise<Void> promise) {
     stream.bytesWritten += buf != null ? buf.readableBytes() : 0L;
+    boolean chunked = request.headers != null && request.headers.contains(TRANSFER_ENCODING, CHUNKED, true);
     HttpRequest nettyRequest = createRequest(request.method, request.uri, request.headers, request.authority, chunked, buf, end);
     synchronized (this) {
+      assert current == null;
       Stream removed = pending.removeFirst();
       assert stream == removed;
+      current = removed;
       inflight.addLast(stream);
-      this.isConnect = connect;
+      // A head without end and without body framing (no chunked, no content-length) has no HTTP body, what follows is a tunnel
+      isConnect = !end && !chunked && (request.headers == null || !request.headers.contains(CONTENT_LENGTH));
       if (clientMetrics != null) {
         ObservableRequest observable = new ObservableRequest(request);
         clientMetrics.requestBegin(stream.metric, request.uri, observable);
@@ -288,26 +316,29 @@ public class Http1ClientConnection extends Http1Connection implements io.vertx.c
         stream.trace = tracer.sendRequest(stream.context, SpanKind.RPC, tracingPolicy, new ObservableRequest(request), operation, headers, HttpUtils.CLIENT_HTTP_REQUEST_TAG_EXTRACTOR);
       }
     }
-    write(nettyRequest, false, promise);
+    unsafeWrite(nettyRequest, promise);
     if (end) {
       endRequest(stream);
     }
   }
 
-  private void writeBufferToChannel(Stream s, ByteBuf buff, boolean end, Promise<Void> listener) {
+  private void writeBufferToChannel(Stream s, ByteBuf buff, boolean end, HttpHeaders trailers, Promise<Void> listener) {
+    assert current == s;
     s.bytesWritten += buff != null ? buff.readableBytes() : 0L;
     Object msg;
     if (isConnect) {
       msg = buff != null ? buff : Unpooled.EMPTY_BUFFER;
       if (end) {
-        write(msg, false, listener)
+        unsafeWrite(msg, listener)
           .addListener(v -> closeInternal());
       } else {
-        write(msg, false);
+        unsafeWrite(msg, listener);
       }
     } else {
       if (end) {
-        if (buff != null && buff.isReadable()) {
+        if (trailers != null) {
+          msg = new DefaultLastHttpContent(buff != null ? buff : Unpooled.EMPTY_BUFFER, trailers);
+        } else if (buff != null && buff.isReadable()) {
           msg = new DefaultLastHttpContent(buff, false);
         } else {
           msg = LastHttpContent.EMPTY_LAST_CONTENT;
@@ -315,7 +346,7 @@ public class Http1ClientConnection extends Http1Connection implements io.vertx.c
       } else {
         msg = new DefaultHttpContent(buff);
       }
-      write(msg, false, listener);
+      unsafeWrite(msg, listener);
       if (end) {
         endRequest(s);
       }
@@ -326,6 +357,8 @@ public class Http1ClientConnection extends Http1Connection implements io.vertx.c
     Stream next;
     boolean responseEnded;
     synchronized (this) {
+      assert s == current;
+      current = null;
       s.requestEnded = true;
       next = pending.peek();
       responseEnded = s.responseEnded;
@@ -356,55 +389,79 @@ public class Http1ClientConnection extends Http1Connection implements io.vertx.c
       return null;
     }
     stream.reset = true;
-    if (!inflight.contains(stream)) {
-      pending.remove(stream);
-      return true;
+    boolean removed = pending.remove(stream);
+    if (!removed && inflight.contains(stream)) {
+      close();
     }
-    close();
-    return false;
+    return removed;
   }
 
-  private void writeHead(Stream stream, io.vertx.core.http.impl.HttpRequestHead request, boolean chunked, ByteBuf buf, boolean end, boolean connect, Promise<Void> listener) {
-    writeToChannel(new MessageWrite() {
+  private WriteResult writeHead(Stream stream, io.vertx.core.http.impl.HttpRequestHead request, ByteBuf buf, boolean end) {
+    WritePromise write = new WritePromise(stream.context) {
       @Override
       public void write() {
-        if (stream.reset) {
-          listener.fail("Stream reset");
-          return;
+        boolean written = false;
+        try {
+          if (stream.reset) {
+            tryFail("Stream reset");
+          } else {
+            stream.request = request;
+            beginRequest(stream, request, buf, end, this);
+            written = true;
+          }
+        } finally {
+          if (!written) {
+            ReferenceCountUtil.release(buf);
+          }
         }
-        stream.request = request;
-        beginRequest(stream, request, chunked, buf, end, connect, listener);
       }
       @Override
       public void cancel(Throwable cause) {
-        listener.fail(cause);
+        ReferenceCountUtil.release(buf);
+        super.cancel(cause);
       }
-    });
+    };
+    writeToChannel(write);
+    return write;
   }
 
-  private void writeBuffer(Stream stream, ByteBuf buff, boolean end, Promise<Void> listener) {
-    writeToChannel(new MessageWrite() {
+  private WriteResult writeBuffer(Stream stream, ByteBuf buff, boolean end, HttpHeaders trailers) {
+    WritePromise write = new WritePromise(stream.context) {
       @Override
       public void write() {
-        if (stream.reset) {
-          listener.fail("Stream reset");
-          return;
+        boolean written = false;
+        try {
+          if (stream.reset) {
+            tryFail("Stream reset");
+          } else if (stream.request == null) {
+            tryFail("Headers must be sent prior sending a message");
+          } else if (stream.requestEnded) {
+            tryFail("Request already ended");
+          } else {
+            writeBufferToChannel(stream, buff, end, trailers, this);
+            written = true;
+          }
+        } finally {
+          if (!written) {
+            ReferenceCountUtil.release(buff);
+          }
         }
-        writeBufferToChannel(stream, buff, end, listener);
       }
-
       @Override
       public void cancel(Throwable cause) {
-        listener.fail(cause);
+        ReferenceCountUtil.release(buff);
+        super.cancel(cause);
       }
-    });
+    };
+    writeToChannel(write);
+    return write;
   }
 
   private abstract static class Stream {
 
     private Promise<HttpClientStream> promise;
 
-    private final InboundMessageQueue<Object> queue;
+    private final InboundMessageQueue<ByteBuf> queue;
     protected final ContextInternal context;
     protected final Http1ClientConnection conn;
     protected final int id;
@@ -421,6 +478,10 @@ public class Http1ClientConnection extends Http1Connection implements io.vertx.c
     private boolean reset;
     private boolean closed;
 
+    // Written by event-loop thread and read by context thread
+    // with an HB relationship
+    MultiMap trailers;
+
     Stream(ContextInternal context, Http1ClientConnection conn, int id, Object metric) {
       this.context = context;
       this.id = id;
@@ -436,11 +497,41 @@ public class Http1ClientConnection extends Http1Connection implements io.vertx.c
           conn.doPause();
         }
         @Override
-        protected void handleMessage(Object item) {
-          if (item instanceof MultiMap) {
-            handleEnd((MultiMap) item);
+        protected void handleMessage(ByteBuf item) {
+          if (item == HttpUtils.END_OF_STREAM_2) {
+            handleEnd();
           } else {
-            handleChunk((Buffer) item);
+            try {
+              handleChunk(item);
+            } finally {
+              item.release();
+            }
+          }
+        }
+        @Override
+        protected ByteBuf releaseMessage(ByteBuf buf) {
+          if (buf == END_OF_STREAM_2) {
+            return END_OF_STREAM_2;
+          } else {
+            try {
+              ByteBuf buffer = VertxByteBufAllocator.DEFAULT.heapBuffer(buf.readableBytes());
+              buffer.writeBytes(buf, buf.readerIndex(), buf.readableBytes());
+              return buffer;
+            } finally {
+              buf.release();
+            }
+          }
+        }
+        @Override
+        protected void handleRelease(ByteBuf msg) {
+          if (msg != END_OF_STREAM_2) {
+            msg.release();
+          }
+        }
+        @Override
+        protected void handleConsumerClosed() {
+          if (trailers == null) {
+            ((StreamImpl)Stream.this).contentHandler.handleClose(HttpUtils.CONNECTION_CLOSED_EXCEPTION);
           }
         }
       };
@@ -454,14 +545,14 @@ public class Http1ClientConnection extends Http1Connection implements io.vertx.c
       return trace;
     }
 
-    public HttpClientStream pause() {
+    public StreamImpl pause() {
       queue.pause();
-      return (HttpClientStream)this;
+      return (StreamImpl)this;
     }
 
-    public HttpClientStream fetch(long amount) {
+    public StreamImpl fetch(long amount) {
       queue.fetch(amount);
-      return (HttpClientStream)this;
+      return (StreamImpl)this;
     }
 
     void onException(Throwable err) {
@@ -471,6 +562,7 @@ public class Http1ClientConnection extends Http1Connection implements io.vertx.c
     void onClose() {
       if (!closed) {
         closed = true;
+        queue.close();
         if (!requestEnded || !responseEnded) {
           onException(HttpUtils.CONNECTION_CLOSED_EXCEPTION);
         }
@@ -491,15 +583,18 @@ public class Http1ClientConnection extends Http1Connection implements io.vertx.c
     }
 
     void onEnd(LastHttpContent trailer) {
-      queue.write(new HeadersAdaptor(trailer.trailingHeaders()));
+      trailers = new HeadersAdaptor(trailer.trailingHeaders());
+      context.emit(null, this::handleTrailers);
+      queue.add(HttpUtils.END_OF_STREAM_2);
     }
 
-    void onChunk(Buffer buff) {
-      queue.write(buff);
+    void onChunk(ByteBuf buff) {
+      queue.add(buff);
     }
 
-    abstract void handleEnd(MultiMap trailer);
-    abstract void handleChunk(Buffer chunk);
+    abstract void handleEnd();
+    abstract void handleTrailers(Void v);
+    abstract void handleChunk(ByteBuf chunk);
     abstract void handleContinue(Void v);
     abstract void handleEarlyHints(MultiMap headers);
     abstract void handleHead(io.vertx.core.http.impl.HttpResponseHead response);
@@ -527,10 +622,9 @@ public class Http1ClientConnection extends Http1Connection implements io.vertx.c
    * We split the stream class in two classes so that the base {@link #Stream} class defines the (mutable)
    * state managed by the connection and this class defines the state managed by the stream implementation
    */
-  private static class StreamImpl extends Stream implements HttpClientStream {
+  private static class StreamImpl extends Stream implements HttpClientStream, ContentEncoder, FlowController {
 
     private Handler<io.vertx.core.http.impl.HttpResponseHead> headHandler;
-    private Handler<Buffer> chunkHandler;
     private Handler<MultiMap> trailerHandler;
     private Handler<Void> drainHandler;
     private Handler<Void> continueHandler;
@@ -538,9 +632,19 @@ public class Http1ClientConnection extends Http1Connection implements io.vertx.c
     private Handler<MultiMap> earlyHintsHandler;
     private Handler<Throwable> exceptionHandler;
     private Handler<Void> closeHandler;
+    private boolean trailersDispatched;
+
+    private final ContentDecoderHandler contentHandler;
+    private io.vertx.core.http.impl.HttpRequestHead head;
 
     StreamImpl(ContextInternal context, Http1ClientConnection conn, int id, Object metric) {
       super(context, conn, id, metric);
+      this.contentHandler = new ContentDecoderHandler(context, this);
+    }
+
+    @Override
+    public <T> Future<T> contentDecoder(ContentDecoder<T> decoder) {
+      return contentHandler.replace(decoder);
     }
 
     @Override
@@ -644,21 +748,60 @@ public class Http1ClientConnection extends Http1Connection implements io.vertx.c
     }
 
     @Override
-    public Future<Void> writeHead(io.vertx.core.http.impl.HttpRequestHead request, boolean chunked, Buffer buf, boolean end, StreamPriority priority, boolean connect) {
-      PromiseInternal<Void> promise = context.promise();
-      conn.writeHead(this, request, chunked, buf != null ? ((BufferInternal)buf).getByteBuf() : null, end, connect, promise);
-      return promise.future();
+    public ByteBufAllocator allocator() {
+      return conn.channel().alloc();
     }
 
     @Override
-    public Future<Void> writeChunk(Buffer buff, boolean end) {
-      if (buff != null || end) {
-        Promise<Void> listener = context.promise();
-        conn.writeBuffer(this, buff != null ? ((BufferInternal)buff).getByteBuf() : null, end, listener);
-        return listener.future();
-      } else {
-        throw new IllegalStateException("???");
+    public HttpClientStream head(io.vertx.core.http.impl.HttpRequestHead request) {
+      if (head != null) {
+        throw new IllegalStateException("Head already set");
       }
+      head = request;
+      return this;
+    }
+
+    @Override
+    public ContentEncoder contentEncoder() {
+      return this;
+    }
+
+    @Override
+    public WriteResult write(ByteBuf buff) {
+      return write(buff, false);
+    }
+
+    @Override
+    public WriteResult end(ByteBuf buff) {
+      return write(buff, true);
+    }
+
+    @Override
+    public WriteResult end() {
+      return write(null, true);
+    }
+
+    private WriteResult write(ByteBuf buff, boolean end) {
+      io.vertx.core.http.impl.HttpRequestHead request = head;
+      if (request != null) {
+        head = null;
+        if (buff != null && !end && !buff.isReadable()) {
+          buff.release();
+          buff = null;
+        }
+        return conn.writeHead(this, request, buff, end);
+      }
+      return conn.writeBuffer(this, buff, end, null);
+    }
+
+    @Override
+    public WriteResult end(MultiMap trailers) {
+      io.vertx.core.http.impl.HttpRequestHead request = head;
+      if (request != null) {
+        head = null;
+        conn.writeHead(this, request, null, false);
+      }
+      return conn.writeBuffer(this, null, true, (HttpHeaders) trailers);
     }
 
     @Override
@@ -705,31 +848,40 @@ public class Http1ClientConnection extends Http1Connection implements io.vertx.c
     }
 
     @Override
-    public HttpClientStream dataHandler(Handler<Buffer> handler) {
-      chunkHandler = handler;
-      return this;
-    }
-
-    @Override
     public HttpClientStream trailersHandler(Handler<MultiMap> handler) {
       trailerHandler = handler;
       return this;
     }
 
     @Override
-    void handleEnd(MultiMap trailer) {
-      Handler<MultiMap> handler = trailerHandler;
-      if (handler != null) {
-        handler.handle(trailer);
+    void handleEnd() {
+      // Trailers are delivered before end handler is called: handleTrailers is emitted via a task before submitting the last message to the inbound queue
+      // However it is possible that when an on-going drain is in progress, the last message submitted will be executed before the trailers task executes
+      // and thus we need to recover from this race here
+      if (!trailersDispatched) {
+        trailersDispatched = true;
+        Handler<MultiMap> handler = trailerHandler;
+        if (handler != null) {
+          handler.handle(trailers);
+        }
+      }
+      contentHandler.handleEnd();
+    }
+
+    @Override
+    void handleTrailers(Void v) {
+      if (!trailersDispatched) {
+        trailersDispatched = true;
+        Handler<MultiMap> handler = trailerHandler;
+        if (handler != null) {
+          handler.handle(trailers);
+        }
       }
     }
 
     @Override
-    void handleChunk(Buffer chunk) {
-      Handler<Buffer> handler = chunkHandler;
-      if (handler != null) {
-        handler.handle(chunk);
-      }
+    void handleChunk(ByteBuf chunk) {
+      contentHandler.handle(chunk);
     }
 
     void handleContinue(Void v) {
@@ -779,7 +931,7 @@ public class Http1ClientConnection extends Http1Connection implements io.vertx.c
   }
 
   private boolean checkLifecycle() {
-    if (wantClose || (shutdownInitiated != null && pending.isEmpty() && inflight.isEmpty())) {
+    if (wantClose || (shutdownInitiated != null && pending.isEmpty() && current == null && inflight.isEmpty())) {
       closeInternal();
       return true;
     } else if (!isConnect) {
@@ -862,6 +1014,8 @@ public class Http1ClientConnection extends Http1Connection implements io.vertx.c
       HttpContent chunk = (HttpContent) obj;
       if (chunk.content().isReadable()) {
         handleResponseChunk(stream, chunk.content());
+      } else {
+        chunk.content().release();
       }
       if (!isConnect && chunk instanceof LastHttpContent) {
         handleResponseEnd(stream, (LastHttpContent) chunk);
@@ -946,16 +1100,16 @@ public class Http1ClientConnection extends Http1Connection implements io.vertx.c
   }
 
   private void handleResponseChunk(Stream stream, ByteBuf chunk) {
-    Buffer buff = BufferInternal.safeBuffer(chunk);
-    int len = buff.length();
+    int len = chunk.readableBytes();
     stream.bytesRead += len;
     if (!stream.reset) {
-      stream.onChunk(buff);
+      stream.onChunk(chunk);
+    } else {
+      chunk.release();
     }
   }
 
   private void handleResponseEnd(Stream stream, LastHttpContent trailer) {
-    boolean check;
     io.vertx.core.http.impl.HttpResponseHead response;
     HttpVersion version;
     synchronized (this) {
@@ -1106,7 +1260,7 @@ public class Http1ClientConnection extends Http1Connection implements io.vertx.c
 
           if (webSocketMetrics != null) {
             ws.setMetric(webSocketMetrics.connected(new ObservableRequest(new HttpRequestHead(
-              ssl ? "https" : "http", HttpMethod.GET, requestURI, headers, authority, "/", null
+              ssl ? "https" : "http", HttpMethod.GET, requestURI, headers, authority, null
             ))));
           }
           ws.pause();
@@ -1217,14 +1371,17 @@ public class Http1ClientConnection extends Http1Connection implements io.vertx.c
   ArrayList<WebSocketClientExtensionHandshaker> initializeWebSocketExtensionHandshakers(WebSocketClientOptions options) {
     ArrayList<WebSocketClientExtensionHandshaker> extensionHandshakers = new ArrayList<>();
     if (options.getTryUsePerFrameCompression()) {
+      int maxAllocation = (int) Math.min(options.getMaxFrameSize() + 512L, Integer.MAX_VALUE);
       extensionHandshakers.add(new DeflateFrameClientExtensionHandshaker(options.getCompressionLevel(),
-        false));
+        false, maxAllocation));
     }
 
     if (options.getTryUsePerMessageCompression()) {
+      int maxAllocation = (int) Math.min(options.getMaxMessageSize() + 512L, Integer.MAX_VALUE);
       extensionHandshakers.add(new PerMessageDeflateClientExtensionHandshaker(options.getCompressionLevel(),
         ZlibCodecFactory.isSupportingWindowSizeAndMemLevel(), PerMessageDeflateServerExtensionHandshaker.MAX_WINDOW_SIZE,
-        options.getCompressionAllowClientNoContext(), options.getCompressionRequestServerNoContext()));
+        options.getCompressionAllowClientNoContext(), options.getCompressionRequestServerNoContext(),
+        maxAllocation));
     }
 
     return extensionHandshakers;
@@ -1253,10 +1410,14 @@ public class Http1ClientConnection extends Http1Connection implements io.vertx.c
       }
     }
     Deque<Stream> pending;
-    List<Stream> inflight;
+    Deque<Stream> inflight;
     synchronized (this) {
+      Stream c = current;
       pending = new ArrayDeque<>(this.pending);
-      inflight = new ArrayList<>(this.inflight);
+      inflight = new ArrayDeque<>(this.inflight);
+      if (c != null && !inflight.contains(c)) {
+        inflight.add(c);
+      }
     }
     for (Stream stream : pending) {
       Promise<HttpClientStream> promise = stream.promise;
@@ -1281,9 +1442,11 @@ public class Http1ClientConnection extends Http1Connection implements io.vertx.c
   }
 
   protected void handleIdle(IdleStateEvent event) {
-    synchronized (this) {
-      if (pending.isEmpty() && inflight.isEmpty()) {
-        return;
+    if (chctx.pipeline().get(WebSocketHandshakeInboundHandler.class) == null) {
+      synchronized (this) {
+        if (pending.isEmpty() && current == null && inflight.isEmpty()) {
+          return;
+        }
       }
     }
     super.handleIdle(event);
@@ -1292,9 +1455,12 @@ public class Http1ClientConnection extends Http1Connection implements io.vertx.c
   @Override
   public boolean handleException(Throwable e) {
     boolean ret = super.handleException(e);
-    List<Stream> allStreams = new ArrayList<>(pending.size() + inflight.size());
+    List<Stream> allStreams = new ArrayList<>(pending.size() + 1 + inflight.size());
     synchronized (this) {
       allStreams.addAll(pending);
+      if (current != null && !inflight.contains(current)) {
+        allStreams.add(current);
+      }
       allStreams.addAll(inflight);
     }
     for (Stream stream : allStreams) {
@@ -1311,7 +1477,6 @@ public class Http1ClientConnection extends Http1Connection implements io.vertx.c
   }
 
   private void createStream(ContextInternal context, Promise<HttpClientStream> promise) {
-    Stream current;
     EventLoop eventLoop = context.nettyEventLoop();
     if (eventLoop.inEventLoop()) {
       Object result;
@@ -1329,7 +1494,7 @@ public class Http1ClientConnection extends Http1Connection implements io.vertx.c
             }
             Stream stream = new StreamImpl(context, this, seq++, metric);
             pending.addLast(stream);
-            if (pending.size() > 1 || ((current = inflight.peekLast()) != null && !current.requestEnded)) {
+            if (pending.size() > 1 || current != null) {
               stream.promise = promise;
               return;
             }
@@ -1405,7 +1570,7 @@ public class Http1ClientConnection extends Http1Connection implements io.vertx.c
     }
     @Override
     public String absoluteURI() {
-      return request.absoluteURI;
+      return request.scheme + "://" + request.authority + request.uri;
     }
     @Override
     public HttpMethod method() {

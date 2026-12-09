@@ -12,19 +12,21 @@
 package io.vertx.tests.net;
 
 import io.vertx.core.json.JsonObject;
+import io.vertx.core.net.ClientSSLOptions;
 import io.vertx.core.net.ProxyOptions;
 import io.vertx.core.net.ProxyType;
 import io.vertx.test.core.TestUtils;
-import io.vertx.test.core.VertxTestBase;
+import org.junit.Before;
 import org.junit.Test;
 
 import static io.vertx.test.core.TestUtils.assertIllegalArgumentException;
 import static io.vertx.test.core.TestUtils.assertNullPointerException;
+import static org.junit.Assert.*;
 
 /**
  * @author <a href="mailto:julien@julienviet.com">Julien Viet</a>
  */
-public class ProxyOptionsTest extends VertxTestBase {
+public class ProxyOptionsTest {
 
   ProxyType randType;
   String randHost;
@@ -33,9 +35,8 @@ public class ProxyOptionsTest extends VertxTestBase {
   String randPassword;
   String randProxyAuthorization;
 
-  @Override
-  public void setUp() throws Exception {
-    super.setUp();
+  @Before
+  public void setUp() {
     randType = TestUtils.randomElement(ProxyType.values());
     randHost = TestUtils.randomAlphaString(10);
     randPort = TestUtils.randomPortInt();
@@ -75,6 +76,31 @@ public class ProxyOptionsTest extends VertxTestBase {
     assertEquals(null, options.getProxyAuthorization());
     assertEquals(options, options.setProxyAuthorization(randProxyAuthorization));
     assertEquals(randProxyAuthorization, options.getProxyAuthorization());
+
+    assertEquals(null, options.getSslOptions());
+    ClientSSLOptions sslOptions = new ClientSSLOptions();
+    assertEquals(options, options.setSslOptions(sslOptions));
+    assertSame(sslOptions, options.getSslOptions());
+  }
+
+  @Test
+  public void testCopyAndJsonSslOptions() {
+    ProxyOptions options = new ProxyOptions()
+      .setType(ProxyType.HTTPS)
+      .setSslOptions(new ClientSSLOptions().setHostnameVerificationAlgorithm("HTTPS"));
+
+    // copy
+    ProxyOptions copy = new ProxyOptions(options);
+    assertEquals(ProxyType.HTTPS, copy.getType());
+    assertNotNull(copy.getSslOptions());
+    assertNotSame(options.getSslOptions(), copy.getSslOptions());
+    assertEquals("HTTPS", copy.getSslOptions().getHostnameVerificationAlgorithm());
+
+    // json round-trip
+    ProxyOptions fromJson = new ProxyOptions(options.toJson());
+    assertEquals(ProxyType.HTTPS, fromJson.getType());
+    assertNotNull(fromJson.getSslOptions());
+    assertEquals("HTTPS", fromJson.getSslOptions().getHostnameVerificationAlgorithm());
   }
 
   @Test

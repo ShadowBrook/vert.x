@@ -23,6 +23,11 @@ public class PoolWaiter<C> {
 
   /**
    * An interface notifying the connection borrower of the waiter lifecycle.
+   *
+   * <p> {@link #onEnqueue} signals the waiter remains in the pool wait queue, {@link #onDequeue}
+   * signals it left the queue: the two are emitted at most once and always paired. An acquisition
+   * satisfied without waiting emits neither. A waiter dequeued by its deadline gets nothing else,
+   * any other dequeue is followed by the acquisition settlement.
    */
   public interface Listener<C> {
 
@@ -35,11 +40,12 @@ public class PoolWaiter<C> {
     }
 
     /**
-     * The waiter is associated with a connection request.
+     * The waiter left the pool wait queue.
      *
      * @param waiter the waiter
+     * @param timeout whether the waiter deadline evicted it
      */
-    default void onConnect(PoolWaiter<C> waiter) {
+    default void onDequeue(PoolWaiter<C> waiter, boolean timeout) {
     }
   }
 
@@ -51,6 +57,7 @@ public class PoolWaiter<C> {
   PoolWaiter<C> next;
   boolean disposed;
   boolean queued;
+  long deadlineNanos;
 
   PoolWaiter(PoolWaiter.Listener<C> listener, ContextInternal context, final int capacity, Completable<Lease<C>> handler) {
     this.listener = listener;

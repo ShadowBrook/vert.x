@@ -13,19 +13,22 @@ package io.vertx.core.internal;
 
 import io.netty.channel.EventLoop;
 import io.vertx.core.*;
-import io.vertx.core.Future;
+import io.vertx.core.Closeable;
 import io.vertx.core.impl.*;
-import io.vertx.core.internal.deployment.DeploymentContext;
 import io.vertx.core.impl.future.FailedFuture;
 import io.vertx.core.impl.future.PromiseImpl;
 import io.vertx.core.impl.future.SucceededFuture;
+import io.vertx.core.internal.deployment.DeploymentContext;
 import io.vertx.core.internal.deployment.DeploymentManager;
 import io.vertx.core.spi.context.storage.AccessMode;
 import io.vertx.core.spi.context.storage.ContextLocal;
 import io.vertx.core.spi.tracing.VertxTracer;
 
 import java.util.Objects;
-import java.util.concurrent.*;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.TimeUnit;
 
 /**
  * This interface provides an api for vert.x core internal use only
@@ -92,20 +95,22 @@ public interface ContextInternal extends Context {
   }
 
   /**
-   * Create a promise and pass it to the {@code handler}, and then returns this future's promise. The {@code handler}
-   * is responsible for completing the promise, if the {@code handler} throws an exception, the promise is attempted
-   * to be failed with this exception.
+   * Create a promise and pass it to the {@code handler} executed on this context (immediately when the current thread is
+   * the thread of this context), and then returns this future's promise. The {@code handler} is responsible for completing the promise, if the {@code handler} throws an exception,
+   * the promise is attempted to be failed with this exception.
    *
    * @param handler the handler completing the promise
    * @return the future of the created promise
    */
   default <T> Future<T> future(Handler<Promise<T>> handler) {
     Promise<T> promise = promise();
-    try {
-      handler.handle(promise);
-    } catch (Throwable t) {
-      promise.tryFail(t);
-    }
+    emit(v -> {
+      try {
+        handler.handle(promise);
+      } catch (Throwable t) {
+        promise.tryFail(t);
+      }
+    });
     return promise.future();
   }
 
@@ -457,13 +462,43 @@ public interface ContextInternal extends Context {
   Future<Void> close();
 
   /**
+   * Register the {@code resource} against the current context. When the owner closes,
+   * the {@code resource} is cascade closed.
+   *
+   * @param resource the actual resource
+   * @return the new resource to use or {@code null} when the resource could not be registered, e.g. on a context close
+   */
+  default <R extends io.vertx.core.internal.Closeable> CloseableResource<R> registerResource(R resource) {
+    return registerResource(CloseableResource.of(resource));
+  }
+
+  /**
+   * Register the {@code resource} against the current context. When the owner closes,
+   * the {@code resource} is cascade closed.
+   *
+   * @param resource the actual resource
+   * @return the new resource to use or {@code null} when the resource could not be registered, e.g. on a context close
+   */
+  default <R> CloseableResource<R> registerResource(CloseableResource<R> resource) {
+    CloseFuture owner = closeFuture();
+    ResourceHook<R> hook = new ResourceHook<>(owner, resource);
+    if (owner.add(hook)) {
+      return hook;
+    } else {
+      return null;
+    }
+  }
+
+  /**
    * Add a close hook.
    *
    * <p> The {@code hook} will be called when the associated resource needs to be released. Hooks are useful
    * for automatically cleanup resources when a Verticle is undeployed.
    *
    * @param hook the close hook
+   * @deprecated instead use {@link #registerResource(CloseableResource)}
    */
+  @Deprecated
   default void addCloseHook(Closeable hook) {
     closeFuture().add(hook);
   }
@@ -498,4 +533,41 @@ public interface ContextInternal extends Context {
   }
 
   ContextBuilder toBuilder();
+
+  @Override
+  default <T> Future<T> executeBlocking(Callable<T> blockingCodeHandler, boolean ordered) {
+    return executeBlocking(blockingCodeHandler, ordered ? EXECUTE_BLOCKING_ORDERED : 0);
+  }
+
+  /**
+   * Request that the blocking code be executed on a virtual thread.
+   * <p>
+   * This is a best-effort flag: if virtual threads are not available on this JVM, the call falls back to the default worker thread pool.
+   */
+  int EXECUTE_BLOCKING_PREFER_VIRTUAL_THREAD = 0x01;
+
+  /**
+   * Enforce FIFO ordering of submitted tasks.
+   * <p>
+   * When set, tasks submitted from the same context are serialized (no two tasks run concurrently).
+   * When absent, tasks may run in parallel.
+   */
+  int EXECUTE_BLOCKING_ORDERED = 0x02;
+
+  /**
+   * Safely execute some blocking code using the supplied flags to influence execution.
+   *
+   * <p>Flag constants may be combined via bitwise OR, for example:
+   * <pre>{@code
+   * context.executeBlocking(callable,
+   *     EXECUTE_BLOCKING_PREFER_VIRTUAL_THREAD | EXECUTE_BLOCKING_PREFER_ORDERED);
+   * }</pre>
+   * </p>
+   *
+   * @param blockingCodeHandler handler representing the blocking code to run
+   * @param flags               bitwise OR of zero or more flags
+   * @param <T>                 the type of the result
+   * @return a future completed when the blocking code is complete
+   */
+  <T> Future<T> executeBlocking(Callable<T> blockingCodeHandler, int flags);
 }

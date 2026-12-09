@@ -11,23 +11,26 @@
 
 package io.vertx.core.http.impl;
 
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
 import io.netty.handler.codec.DecoderResult;
 import io.netty.handler.codec.http.*;
-import io.netty.handler.codec.http.multipart.Attribute;
-import io.netty.handler.codec.http.multipart.HttpPostRequestDecoder;
-import io.netty.handler.codec.http.multipart.InterfaceHttpData;
 import io.vertx.codegen.annotations.Nullable;
 import io.vertx.core.Future;
 import io.vertx.core.Handler;
 import io.vertx.core.MultiMap;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpHeaders;
+import io.vertx.core.http.impl.form.FormDecoder;
+import io.vertx.core.impl.buffer.VertxByteBufAllocator;
 import io.vertx.core.internal.buffer.BufferInternal;
 import io.vertx.core.http.Cookie;
 import io.vertx.core.http.HttpMethod;
 import io.vertx.core.http.HttpVersion;
 import io.vertx.core.http.*;
 import io.vertx.core.internal.ContextInternal;
+import io.vertx.core.internal.http.ContentDecoder;
+import io.vertx.core.internal.http.FlowController;
 import io.vertx.core.internal.http.QueryParamDecoder;
 import io.vertx.core.net.HostAndPort;
 import io.vertx.core.net.NetSocket;
@@ -38,7 +41,7 @@ import java.util.Set;
 /**
  * @author <a href="mailto:julien@julienviet.com">Julien Viet</a>
  */
-public class HttpServerRequestImpl extends HttpServerRequestBase {
+public class HttpServerRequestImpl extends HttpServerRequestBase implements ContentDecoder<Void> {
 
   private final ContextInternal context;
   private final HttpServerStream stream;
@@ -51,20 +54,23 @@ public class HttpServerRequestImpl extends HttpServerRequestBase {
   private final int maxFormBufferedBytes;
   private final Handler<HttpServerRequest> handler;
 
-  // Accessed on context thread
   private HttpMethod method;
   private String scheme;
   private String uri;
   private MultiMap headersMap;
+  private MultiMap trailers;
   private HostAndPort authority;
   private HostAndPort realAuthority;
   private String absoluteURI;
   private MultiMap attributes;
   private HttpEventHandler eventHandler;
+  private Throwable failure;
   private boolean ended;
   private Handler<HttpServerFileUpload> uploadHandler;
   private boolean expectMultipart;
-  private HttpPostRequestDecoder postRequestDecoder;
+  private FormDecoder formDecoder;
+  private long bytesRead;
+  private FlowController flowController;
 
   public HttpServerRequestImpl(Handler<HttpServerRequest> handler,
                                HttpServerStream stream,
@@ -93,14 +99,36 @@ public class HttpServerRequestImpl extends HttpServerRequestBase {
     stream.resetHandler(this::handleReset);
     stream.exceptionHandler(this::handleException);
     stream.closeHandler(this::handleClosed);
-    stream.dataHandler(this::handleData);
+    stream.contentDecoder(this);
     stream.trailersHandler(this::handleTrailers);
     stream.drainHandler(response::handleWriteQueueDrained);
   }
 
+  @Override
+  public void init(FlowController flowController) {
+    this.flowController = flowController;
+  }
+
+  @Override
+  public void handle(ByteBuf chunk) {
+    ByteBuf buffer = VertxByteBufAllocator.DEFAULT.heapBuffer(chunk.readableBytes());
+    buffer.writeBytes(chunk, chunk.readerIndex(), chunk.readableBytes());
+    Buffer buff = BufferInternal.buffer(buffer);
+    handleData(buff);
+  }
+
+  @Override
+  public void handleClose(Throwable cause) {
+  }
+
+  @Override
+  public <T> Future<T> contentDecoder(ContentDecoder<T> decoder) {
+    return stream.contentDecoder(decoder);
+  }
+
   private HttpEventHandler eventHandler(boolean create) {
     if (eventHandler == null && create) {
-      eventHandler = new HttpEventHandler(context);
+      eventHandler = new HttpEventHandler(context, failure);
     }
     return eventHandler;
   }
@@ -136,11 +164,7 @@ public class HttpServerRequestImpl extends HttpServerRequestBase {
   }
 
   private void handleException(Throwable cause) {
-    boolean notify;
-    synchronized (connection) {
-      notify = !ended;
-    }
-    if (notify) {
+    if (!ended) {
       notifyException(cause);
     }
     response.handleException(cause);
@@ -151,34 +175,16 @@ public class HttpServerRequestImpl extends HttpServerRequestBase {
   }
 
   private void notifyException(Throwable failure) {
-    InterfaceHttpData upload = null;
-    HttpEventHandler handler;
-    synchronized (connection) {
-      if (postRequestDecoder != null) {
-        upload = postRequestDecoder.currentPartialHttpData();
-      }
-      handler = eventHandler;
-    }
+    HttpEventHandler handler = eventHandler;
     if (handler != null) {
       handler.handleException(failure);
-    }
-    if (upload instanceof NettyFileUpload) {
-      ((NettyFileUpload)upload).handleException(failure);
+    } else if (this.failure == null) {
+      this.failure = failure;
     }
   }
 
   public void handleData(Buffer data) {
-    if (postRequestDecoder != null) {
-      try {
-        postRequestDecoder.offer(new DefaultHttpContent(((BufferInternal)data).getByteBuf()));
-      } catch (HttpPostRequestDecoder.ErrorDataDecoderException |
-               HttpPostRequestDecoder.TooLongFormFieldException |
-               HttpPostRequestDecoder.TooManyFormFieldsException e) {
-        postRequestDecoder.destroy();
-        postRequestDecoder = null;
-        handleException(e);
-      }
-    }
+    bytesRead += data.length();
     HttpEventHandler handler = eventHandler;
     if (handler != null) {
       handler.handleChunk(data);
@@ -186,48 +192,25 @@ public class HttpServerRequestImpl extends HttpServerRequestBase {
   }
 
   public void handleTrailers(MultiMap trailers) {
-    HttpEventHandler handler;
-    synchronized (connection) {
-      ended = true;
-      if (postRequestDecoder != null) {
-        try {
-          postRequestDecoder.offer(LastHttpContent.EMPTY_LAST_CONTENT);
-          while (postRequestDecoder.hasNext()) {
-            InterfaceHttpData data = postRequestDecoder.next();
-            if (data instanceof Attribute) {
-              Attribute attr = (Attribute) data;
-              try {
-                formAttributes().add(attr.getName(), attr.getValue());
-              } catch (Exception e) {
-                // Will never happen, anyway handle it somehow just in case
-                handleException(e);
-              } finally {
-                attr.release();
-              }
-            }
-          }
-        } catch (HttpPostRequestDecoder.EndOfDataDecoderException e) {
-          // ignore this as it is expected
-        } catch (Exception e) {
-          handleException(e);
-        } finally {
-          postRequestDecoder.destroy();
-          postRequestDecoder = null;
-        }
-      }
-      handler = eventHandler;
-    }
-    if (handler != null) {
-      handler.handleEnd();
+    MultiMap t = this.trailers;
+    if (t != null) {
+      t.setAll(trailers);
+    } else {
+      this.trailers = trailers;
     }
   }
 
-  public void handleReset(long errorCode) {
-    boolean notify;
-    synchronized (connection) {
-      notify = !ended;
+  public Void handleEnd() {
+    ended = true;
+    HttpEventHandler handler = eventHandler;
+    if (handler != null) {
+      handler.handleEnd();
     }
-    if (notify) {
+    return null;
+  }
+
+  public void handleReset(long errorCode) {
+    if (!ended) {
       notifyException(new StreamResetException(errorCode));
     }
     response.handleReset(errorCode);
@@ -255,36 +238,35 @@ public class HttpServerRequestImpl extends HttpServerRequestBase {
   }
 
   @Override
+  public ByteBufAllocator allocator() {
+    return stream.allocator();
+  }
+
+  @Override
   public HttpServerRequest exceptionHandler(Handler<Throwable> handler) {
-    synchronized (connection) {
-      HttpEventHandler eventHandler = eventHandler(handler != null);
-      if (eventHandler != null) {
-        eventHandler.exceptionHandler(handler);
-      }
+    HttpEventHandler eventHandler = eventHandler(handler != null);
+    if (eventHandler != null) {
+      eventHandler.exceptionHandler(handler);
     }
     return this;
   }
 
   @Override
   public HttpServerRequest handler(Handler<Buffer> handler) {
-    synchronized (connection) {
-      if (handler != null) {
-        checkEnded();
-      }
-      HttpEventHandler eventHandler = eventHandler(handler != null);
-      if (eventHandler != null) {
-        eventHandler.chunkHandler(handler);
-      }
+    if (handler != null) {
+      checkEnded();
+    }
+    HttpEventHandler eventHandler = eventHandler(handler != null);
+    if (eventHandler != null) {
+      eventHandler.chunkHandler(handler);
     }
     return this;
   }
 
   @Override
   public HttpServerRequest pause() {
-    synchronized (connection) {
-      checkEnded();
-      stream.pause();
-    }
+    checkEnded();
+    flowController.pause();
     return this;
   }
 
@@ -295,23 +277,19 @@ public class HttpServerRequestImpl extends HttpServerRequestBase {
 
   @Override
   public HttpServerRequest fetch(long amount) {
-    synchronized (connection) {
-      checkEnded();
-      stream.fetch(amount);
-    }
+    checkEnded();
+    flowController.fetch(amount);
     return this;
   }
 
   @Override
   public HttpServerRequest endHandler(Handler<Void> handler) {
-    synchronized (connection) {
-      if (handler != null) {
-        checkEnded();
-      }
-      HttpEventHandler eventHandler = eventHandler(handler != null);
-      if (eventHandler != null) {
-        eventHandler.endHandler(handler);
-      }
+    if (handler != null) {
+      checkEnded();
+    }
+    HttpEventHandler eventHandler = eventHandler(handler != null);
+    if (eventHandler != null) {
+      eventHandler.endHandler(handler);
     }
     return this;
   }
@@ -328,19 +306,15 @@ public class HttpServerRequestImpl extends HttpServerRequestBase {
 
   @Override
   public String path() {
-    synchronized (connection) {
-      return uri != null ? HttpUtils.parsePath(uri) : null;
-    }
+    return uri != null ? HttpUtils.parsePath(uri) : null;
   }
 
   @Override
   public String query() {
-    synchronized (connection) {
-      if (uri == null) {
-        return null;
-      } else {
-        return HttpUtils.parseQuery(uri);
-      }
+    if (uri == null) {
+      return null;
+    } else {
+      return HttpUtils.parseQuery(uri);
     }
   }
 
@@ -361,7 +335,7 @@ public class HttpServerRequestImpl extends HttpServerRequestBase {
 
   @Override
   public long bytesRead() {
-    return stream.bytesRead();
+    return bytesRead;
   }
 
   @Override
@@ -384,12 +358,10 @@ public class HttpServerRequestImpl extends HttpServerRequestBase {
     if (method == HttpMethod.CONNECT) {
       return null;
     }
-    synchronized (connection) {
-      if (absoluteURI == null) {
-        absoluteURI = HttpUtils.absoluteURI(serverOrigin, this);
-      }
-      return absoluteURI;
+    if (absoluteURI == null) {
+      absoluteURI = HttpUtils.absoluteURI(serverOrigin, this);
     }
+    return absoluteURI;
   }
 
   @Override
@@ -399,64 +371,51 @@ public class HttpServerRequestImpl extends HttpServerRequestBase {
 
   @Override
   public HttpServerRequest setExpectMultipart(boolean expect) {
-    synchronized (connection) {
-      checkEnded();
-      expectMultipart = expect;
-      if (expect) {
-        if (postRequestDecoder == null) {
-          String contentType = headersMap.get(HttpHeaderNames.CONTENT_TYPE);
-          if (contentType == null) {
-            throw new IllegalStateException("Request must have a content-type header to decode a multipart request");
-          }
-          if (!HttpUtils.isValidMultipartContentType(contentType)) {
-            throw new IllegalStateException("Request must have a valid content-type header to decode a multipart request");
-          }
-          if (!HttpUtils.isValidMultipartMethod(method.toNetty())) {
-            throw new IllegalStateException("Request method must be one of POST, PUT, PATCH or DELETE to decode a multipart request");
-          }
-          HttpRequest req = new DefaultHttpRequest(
-            io.netty.handler.codec.http.HttpVersion.HTTP_1_1,
-            method.toNetty(),
-            uri);
+    checkEnded();
+    if (expect) {
+      if (formDecoder == null) {
+        HttpRequest req = new DefaultHttpRequest(
+          io.netty.handler.codec.http.HttpVersion.HTTP_1_1,
+          method.toNetty(),
+          uri);
+        String contentType = headersMap.get(HttpHeaderNames.CONTENT_TYPE);
+        if (contentType != null) {
           req.headers().add(HttpHeaderNames.CONTENT_TYPE, contentType);
-          NettyFileUploadDataFactory factory = new NettyFileUploadDataFactory(context, this, () -> uploadHandler);
-          factory.setMaxLimit(maxFormAttributeSize);
-          postRequestDecoder = new HttpPostRequestDecoder(factory, req, HttpConstants.DEFAULT_CHARSET, maxFormFields, maxFormBufferedBytes);
         }
-      } else {
-        postRequestDecoder = null;
+        FormDecoder decoder = new FormDecoder(context, req, maxFormAttributeSize, maxFormFields, maxFormBufferedBytes,
+          () -> uploadHandler, formAttributes(), this::handleException, this::handleData, v -> handleEnd());
+        stream.contentDecoder(decoder);
+        formDecoder = decoder;
       }
+    } else if (formDecoder != null) {
+      stream.contentDecoder(this);
+      formDecoder = null;
     }
+    expectMultipart = expect;
     return this;
   }
 
   @Override
   public boolean isExpectMultipart() {
-    synchronized (connection) {
-      return expectMultipart;
-    }
+    return expectMultipart;
   }
 
   @Override
   public HttpServerRequest uploadHandler(@Nullable Handler<HttpServerFileUpload> handler) {
-    synchronized (connection) {
-      if (handler != null) {
-        checkEnded();
-      }
-      uploadHandler = handler;
-      return this;
+    if (handler != null) {
+      checkEnded();
     }
+    uploadHandler = handler;
+    return this;
   }
 
   @Override
   public MultiMap formAttributes() {
-    synchronized (connection) {
-      // Create it lazily
-      if (attributes == null) {
-        attributes = MultiMap.caseInsensitiveMultiMap();
-      }
-      return attributes;
+    // Create it lazily
+    if (attributes == null) {
+      attributes = MultiMap.caseInsensitiveMultiMap();
     }
+    return attributes;
   }
 
   @Override
@@ -476,9 +435,21 @@ public class HttpServerRequestImpl extends HttpServerRequestBase {
 
   @Override
   public boolean isEnded() {
-    synchronized (connection) {
-      return ended;
+    return ended;
+  }
+
+  @Override
+  public String getTrailer(String trailerName) {
+    MultiMap t = trailers;
+    return t != null ? t.get(trailerName) : null;
+  }
+
+  @Override
+  public MultiMap trailers() {
+    if (trailers == null) {
+      trailers = MultiMap.caseInsensitiveMultiMap();
     }
+    return trailers;
   }
 
   @Override
@@ -493,13 +464,13 @@ public class HttpServerRequestImpl extends HttpServerRequestBase {
   }
 
   @Override
-  public synchronized Future<Buffer> body() {
+  public Future<Buffer> body() {
     checkEnded();
     return eventHandler(true).body();
   }
 
   @Override
-  public synchronized Future<Void> end() {
+  public Future<Void> end() {
     checkEnded();
     return eventHandler(true).end();
   }
@@ -545,5 +516,9 @@ public class HttpServerRequestImpl extends HttpServerRequestBase {
   public HttpServerRequest routed(String route) {
     stream.routed(route);
     return this;
+  }
+
+  public HttpServerStream stream() {
+    return stream;
   }
 }

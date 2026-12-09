@@ -20,6 +20,7 @@ import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.*;
 import io.vertx.core.internal.ContextInternal;
 import io.vertx.core.internal.PromiseInternal;
+import io.vertx.core.net.HostAndPort;
 import io.vertx.core.net.SocketAddress;
 
 import javax.net.ssl.SSLSession;
@@ -38,12 +39,14 @@ import java.util.Map;
 public class UnpooledHttpClientConnection implements io.vertx.core.http.HttpClientConnection {
 
   private final HttpClientConnection actual;
+  private final boolean validateUri;
   private final Deque<PromiseInternal<HttpClientStream>> pending;
   private long concurrency;
   private long inflight;
 
-  public UnpooledHttpClientConnection(HttpClientConnection actual) {
+  public UnpooledHttpClientConnection(HttpClientConnection actual, boolean validateUri) {
     this.actual = actual;
+    this.validateUri = validateUri;
     this.concurrency = actual.concurrency();
     this.pending = new ArrayDeque<>();
   }
@@ -220,6 +223,13 @@ public class UnpooledHttpClientConnection implements io.vertx.core.http.HttpClie
    * @return a future notified with the created request
    */
   public Future<HttpClientRequest> request(ContextInternal context, RequestOptions options) {
+    if (validateUri && options != null && options.getURI() != null) {
+      try {
+        HttpUtils.validateRequestURI(options.getURI());
+      } catch (IllegalArgumentException e) {
+        return context.failedFuture(e);
+      }
+    }
     Future<HttpClientStream> future;
     synchronized (this) {
       if (inflight >= concurrency) {
@@ -228,12 +238,23 @@ public class UnpooledHttpClientConnection implements io.vertx.core.http.HttpClie
         future = promise.future();
       } else {
         inflight++;
-        future = actual.createStream(context);
+        future = createStream(context);
       }
     }
+    String host = options.getHost();
+    Integer port = options.getPort();
+    HostAndPort authority;
+    if (host != null && port != null) {
+      authority = HostAndPort.authority(host, port);
+    } else {
+      authority = actual.authority();
+    }
     return future.map(stream -> {
-      HttpClientRequestImpl request = new HttpClientRequestImpl(this, stream);
-      stream.closeHandler(this::checkPending);
+      HttpClientRequestImpl request = new HttpClientRequestImpl(authority, this, stream, validateUri);
+      stream.closeHandler(v -> {
+        checkPending(v);
+        request.handleClosed();
+      });
       if (options != null) {
         request.init(options);
       }
@@ -249,7 +270,15 @@ public class UnpooledHttpClientConnection implements io.vertx.core.http.HttpClie
       }
       inflight++;
     }
-    actual.createStream(promise.context()).onComplete(promise);
+    createStream(promise.context()).onComplete(promise);
+  }
+
+  private Future<HttpClientStream> createStream(ContextInternal context) {
+    return actual.createStream(context).andThen(ar -> {
+      if (ar.failed()) {
+        checkPending(null);
+      }
+    });
   }
 
   @Override

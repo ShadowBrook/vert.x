@@ -10,6 +10,8 @@
  */
 package io.vertx.core.http.impl.tcp;
 
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPipeline;
@@ -18,17 +20,18 @@ import io.vertx.codegen.annotations.Nullable;
 import io.vertx.core.Future;
 import io.vertx.core.Handler;
 import io.vertx.core.MultiMap;
-import io.vertx.core.Promise;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.*;
 import io.vertx.core.http.HttpVersion;
 import io.vertx.core.http.impl.*;
 import io.vertx.core.http.impl.HttpClientConnection;
 import io.vertx.core.http.impl.HttpRequestHead;
-import io.vertx.core.http.impl.headers.Http1xHeaders;
 import io.vertx.core.http.impl.http1.Http1ClientConnection;
 import io.vertx.core.internal.ContextInternal;
-import io.vertx.core.internal.PromiseInternal;
+import io.vertx.core.internal.streams.WriteResult;
+import io.vertx.core.internal.streams.WritableWrite;
+import io.vertx.core.internal.http.ContentDecoder;
+import io.vertx.core.internal.http.ContentEncoder;
 import io.vertx.core.internal.logging.Logger;
 import io.vertx.core.internal.logging.LoggerFactory;
 import io.vertx.core.net.HostAndPort;
@@ -40,6 +43,7 @@ import javax.net.ssl.SSLSession;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 
 /**
  * A connection that attempts to perform a protocol upgrade to H2C. The connection might use HTTP/1 or H2C
@@ -56,6 +60,7 @@ public class Http2UpgradeClientConnection implements io.vertx.core.http.impl.Htt
   private final ClientMetrics<?, ?, ?> clientMetrics;
   private io.vertx.core.http.impl.HttpClientConnection current;
   private boolean upgradeProcessed;
+  private Handler<Void> upgradeRejectedHandler;
 
   private Handler<Void> closeHandler;
   private Handler<Void> shutdownHandler;
@@ -79,9 +84,24 @@ public class Http2UpgradeClientConnection implements io.vertx.core.http.impl.Htt
     return current;
   }
 
+  /**
+   * @return whether the clear-text upgrade has not been resolved yet
+   */
+  public boolean upgradePending() {
+    return current instanceof Http1ClientConnection && !upgradeProcessed;
+  }
+
+  /**
+   * Set the handler signalled when the clear-text upgrade is rejected and the connection remains HTTP/1.1.
+   */
+  public Http2UpgradeClientConnection upgradeRejectedHandler(Handler<Void> handler) {
+    upgradeRejectedHandler = handler;
+    return this;
+  }
+
   @Override
   public MultiMap newHttpRequestHeaders() {
-    return Http1xHeaders.httpHeaders();
+    return current.newHttpRequestHeaders();
   }
 
   @Override
@@ -119,7 +139,7 @@ public class Http2UpgradeClientConnection implements io.vertx.core.http.impl.Htt
     return current.creationTimestamp();
   }
 
-  private static class DelegatingStream implements HttpClientStream {
+  private static class DelegatingStream implements HttpClientStream, ContentEncoder {
 
     private final Http2UpgradeClientConnection connection;
     private final HttpClientStream delegate;
@@ -160,13 +180,39 @@ public class Http2UpgradeClientConnection implements io.vertx.core.http.impl.Htt
     }
 
     @Override
-    public Future<Void> writeHead(io.vertx.core.http.impl.HttpRequestHead request, boolean chunked, Buffer buf, boolean end, StreamPriority priority, boolean connect) {
-      return delegate.writeHead(request, chunked, buf, end, priority, connect);
+    public ByteBufAllocator allocator() {
+      return delegate.allocator();
     }
 
     @Override
-    public Future<Void> writeChunk(Buffer buf, boolean end) {
-      return delegate.writeChunk(buf, end);
+    public HttpClientStream head(io.vertx.core.http.impl.HttpRequestHead request) {
+      delegate.head(request);
+      return this;
+    }
+
+    @Override
+    public ContentEncoder contentEncoder() {
+      return this;
+    }
+
+    @Override
+    public WriteResult write(ByteBuf buf) {
+      return delegate.contentEncoder().write(buf);
+    }
+
+    @Override
+    public WriteResult end(ByteBuf buf) {
+      return delegate.contentEncoder().end(buf);
+    }
+
+    @Override
+    public WriteResult end() {
+      return delegate.contentEncoder().end();
+    }
+
+    @Override
+    public WriteResult end(MultiMap trailers) {
+      return delegate.end(trailers);
     }
 
     @Override
@@ -205,9 +251,8 @@ public class Http2UpgradeClientConnection implements io.vertx.core.http.impl.Htt
     }
 
     @Override
-    public HttpClientStream dataHandler(Handler<Buffer> handler) {
-      delegate.dataHandler(handler);
-      return this;
+    public <T> Future<T> contentDecoder(ContentDecoder<T> decoder) {
+      return delegate.contentDecoder(decoder);
     }
 
     @Override
@@ -225,18 +270,6 @@ public class Http2UpgradeClientConnection implements io.vertx.core.http.impl.Htt
     @Override
     public HttpClientStream closeHandler(Handler<Void> handler) {
       delegate.closeHandler(handler);
-      return this;
-    }
-
-    @Override
-    public HttpClientStream pause() {
-      delegate.pause();
-      return this;
-    }
-
-    @Override
-    public HttpClientStream fetch(long amount) {
-      delegate.fetch(amount);
       return this;
     }
 
@@ -295,12 +328,11 @@ public class Http2UpgradeClientConnection implements io.vertx.core.http.impl.Htt
    * The first stream that will send the request using HTTP/1, upgrades the connection when the protocol
    * switches and receives the response with HTTP/2 frames.
    */
-  private static class UpgradingStream implements HttpClientStream {
+  private static class UpgradingStream implements HttpClientStream, ContentEncoder {
 
     void handleUpgrade(io.vertx.core.http.impl.HttpClientConnection conn, HttpClientStream stream) {
       upgradedStream = stream;
       upgradedStream.headHandler(headHandler);
-      upgradedStream.dataHandler(chunkHandler);
       upgradedStream.trailersHandler(trailersHandler);
       upgradedStream.priorityChangeHandler(priorityHandler);
       upgradedStream.exceptionHandler(exceptionHandler);
@@ -312,7 +344,6 @@ public class Http2UpgradeClientConnection implements io.vertx.core.http.impl.Htt
       upgradedStream.customFrameHandler(unknownFrameHandler);
       upgradedStream.closeHandler(closeHandler);
       upgradingStream.headHandler(null);
-      upgradingStream.dataHandler(null);
       upgradingStream.trailersHandler(null);
       upgradingStream.priorityChangeHandler(null);
       upgradingStream.exceptionHandler(null);
@@ -323,7 +354,6 @@ public class Http2UpgradeClientConnection implements io.vertx.core.http.impl.Htt
       upgradingStream.customFrameHandler(null);
       upgradingStream.closeHandler(null);
       headHandler = null;
-      chunkHandler = null;
       trailersHandler = null;
       priorityHandler = null;
       exceptionHandler = null;
@@ -334,6 +364,7 @@ public class Http2UpgradeClientConnection implements io.vertx.core.http.impl.Htt
       pushHandler = null;
       closeHandler = null;
       upgradedConnection.current = conn;
+      upgradedConnection.upgradeProcessed = true;
       conn.closeHandler(upgradedConnection.closeHandler);
       conn.exceptionHandler(upgradedConnection.exceptionHandler);
       conn.pingHandler(upgradedConnection.pingHandler);
@@ -353,6 +384,7 @@ public class Http2UpgradeClientConnection implements io.vertx.core.http.impl.Htt
       upgradedConnection.evictionHandler = null;
       upgradedConnection.concurrencyChangeHandler = null;
       upgradedConnection.invalidMessageHandler = null;
+      upgradedConnection.upgradeRejectedHandler = null;
       concurrencyChangeHandler.handle(conn.concurrency());
     }
 
@@ -363,7 +395,6 @@ public class Http2UpgradeClientConnection implements io.vertx.core.http.impl.Htt
     private final ClientMetrics<?, ?, ?> clientMetrics;
     private HttpClientStream upgradedStream;
     private Handler<io.vertx.core.http.impl.HttpResponseHead> headHandler;
-    private Handler<Buffer> chunkHandler;
     private Handler<MultiMap> trailersHandler;
     private Handler<StreamPriority> priorityHandler;
     private Handler<Throwable> exceptionHandler;
@@ -374,6 +405,7 @@ public class Http2UpgradeClientConnection implements io.vertx.core.http.impl.Htt
     private Handler<HttpClientPush> pushHandler;
     private Handler<HttpFrame> unknownFrameHandler;
     private Handler<Void> closeHandler;
+    private boolean upgradeRejected;
 
     UpgradingStream(HttpClientStream stream, Http2UpgradeClientConnection upgradedConnection, ClientMetrics<?, ?, ?> clientMetrics,
                     Http2ChannelUpgrade upgrade, Http1ClientConnection upgradingConnection) {
@@ -393,12 +425,7 @@ public class Http2UpgradeClientConnection implements io.vertx.core.http.impl.Htt
      * HTTP/2 clear text upgrade here.
      */
     @Override
-    public Future<Void> writeHead(io.vertx.core.http.impl.HttpRequestHead request,
-                                  boolean chunked,
-                                  Buffer buf,
-                                  boolean end,
-                                  StreamPriority priority,
-                                  boolean connect) {
+    public HttpClientStream head(io.vertx.core.http.impl.HttpRequestHead request) {
       UpgradeResult blah = new UpgradeResult() {
         @Override
         public void upgradeAccepted(io.vertx.core.http.impl.HttpClientConnection connection, HttpClientStream upgradedStream) {
@@ -406,7 +433,13 @@ public class Http2UpgradeClientConnection implements io.vertx.core.http.impl.Htt
         }
         @Override
         public void upgradeRejected() {
+          UpgradingStream.this.upgradeRejected = true;
           UpgradingStream.this.upgradedConnection.upgradeProcessed = true;
+          Handler<Void> handler = UpgradingStream.this.upgradedConnection.upgradeRejectedHandler;
+          UpgradingStream.this.upgradedConnection.upgradeRejectedHandler = null;
+          if (handler != null) {
+            handler.handle(null);
+          }
         }
         @Override
         public void upgradeFailure(Throwable cause) {
@@ -418,30 +451,15 @@ public class Http2UpgradeClientConnection implements io.vertx.core.http.impl.Htt
           log.error(cause.getMessage(), cause);
         }
       };
-      upgrade.upgrade(upgradingStream, request, buf, end,
+      upgrade.upgrade(upgradingStream, request, null, false,
         upgradingConnection.channelHandlerContext().channel(), clientMetrics, blah);
-      PromiseInternal<Void> promise = upgradingStream.context().promise();
-      writeHead(request, chunked, buf, end, priority, connect, promise);
-      return promise.future();
-    }
-
-    private void writeHead(io.vertx.core.http.impl.HttpRequestHead head,
-                           boolean chunked,
-                           Buffer buf,
-                           boolean end,
-                           StreamPriority priority,
-                           boolean connect,
-                           Promise<Void> promise) {
       EventExecutor exec = upgradingConnection.channelHandlerContext().executor();
       if (exec.inEventLoop()) {
-        upgradingStream.writeHead(head, chunked, buf, end, priority, connect);
-        if (end) {
-          ChannelPipeline pipeline = upgradingConnection.channelHandlerContext().pipeline();
-          pipeline.fireUserEventTriggered(SEND_BUFFERED_MESSAGES_EVENT);
-        }
+        upgradingStream.head(request);
       } else {
-        exec.execute(() -> writeHead(head, chunked, buf, end, priority, connect, promise));
+        exec.execute(() -> upgradingStream.head(request));
       }
+      return this;
     }
 
     @Override
@@ -471,6 +489,11 @@ public class Http2UpgradeClientConnection implements io.vertx.core.http.impl.Htt
     @Override
     public ContextInternal context() {
       return upgradingStream.context();
+    }
+
+    @Override
+    public ByteBufAllocator allocator() {
+      return upgradingStream.allocator();
     }
 
     @Override
@@ -562,14 +585,14 @@ public class Http2UpgradeClientConnection implements io.vertx.core.http.impl.Htt
     }
 
     @Override
-    public HttpClientStream dataHandler(Handler<Buffer> handler) {
+    public <T> Future<T> contentDecoder(ContentDecoder<T> decoder) {
       if (upgradedStream != null) {
-        upgradedStream.dataHandler(handler);
+        return upgradedStream.contentDecoder(decoder);
+      } else if (upgradeRejected) {
+        return upgradingStream.contentDecoder(decoder);
       } else {
-        upgradingStream.dataHandler(handler);
-        chunkHandler = handler;
+        throw new IllegalStateException("Upgrade in progress");
       }
-      return this;
     }
 
     @Override
@@ -625,13 +648,37 @@ public class Http2UpgradeClientConnection implements io.vertx.core.http.impl.Htt
     }
 
     @Override
-    public Future<Void> writeChunk(Buffer buf, boolean end) {
+    public ContentEncoder contentEncoder() {
+      return this;
+    }
+
+    @Override
+    public WriteResult write(ByteBuf buf) {
+      return write(stream -> stream.contentEncoder().write(buf), false);
+    }
+
+    @Override
+    public WriteResult end(ByteBuf buf) {
+      return write(stream -> stream.contentEncoder().end(buf), true);
+    }
+
+    @Override
+    public WriteResult end() {
+      return write(stream -> stream.contentEncoder().end(), true);
+    }
+
+    @Override
+    public WriteResult end(MultiMap trailers) {
+      return write(stream -> stream.end(trailers), true);
+    }
+
+    private WriteResult write(Function<HttpClientStream, WriteResult> op, boolean end) {
       EventExecutor exec = upgradingConnection.channelHandlerContext().executor();
       if (exec.inEventLoop()) {
-        Future<Void> future = upgradingStream.writeChunk(buf, end);
+        WriteResult future = op.apply(upgradingStream);
         if (end) {
           ChannelPipeline pipeline = upgradingConnection.channelHandlerContext().pipeline();
-          future = future.andThen(ar -> {
+          future.onComplete(ar -> {
             if (ar.succeeded()) {
               pipeline.fireUserEventTriggered(SEND_BUFFERED_MESSAGES_EVENT);
             }
@@ -639,12 +686,13 @@ public class Http2UpgradeClientConnection implements io.vertx.core.http.impl.Htt
         }
         return future;
       } else {
-        Promise<Void> promise = upgradingStream.context().promise();
+        // The write is deferred to the event loop: assume writable during the upgrade window
+        WritableWrite promise = new WritableWrite(upgradingStream.context());
         exec.execute(() -> {
-          Future<Void> future = writeChunk(buf, end);
+          Future<Void> future = write(op, end);
           future.onComplete(promise);
         });
-        return promise.future();
+        return promise;
       }
     }
 
@@ -655,26 +703,6 @@ public class Http2UpgradeClientConnection implements io.vertx.core.http.impl.Htt
       } else {
         return upgradingStream.writeFrame(type, flags, payload);
       }
-    }
-
-    @Override
-    public HttpClientStream pause() {
-      if (upgradedStream != null) {
-        upgradedStream.pause();
-      } else {
-        upgradingStream.pause();
-      }
-      return this;
-    }
-
-    @Override
-    public HttpClientStream fetch(long amount) {
-      if (upgradedStream != null) {
-        upgradedStream.fetch(amount);
-      } else {
-        upgradingStream.fetch(amount);
-      }
-      return this;
     }
 
     @Override

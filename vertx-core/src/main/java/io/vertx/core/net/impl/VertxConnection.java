@@ -12,21 +12,24 @@ package io.vertx.core.net.impl;
 
 import io.netty.buffer.Unpooled;
 import io.netty.channel.*;
+import io.netty.handler.ssl.SslHandler;
 import io.netty.handler.timeout.IdleStateEvent;
 import io.netty.util.ReferenceCountUtil;
 import io.netty.util.ReferenceCounted;
 import io.netty.util.concurrent.EventExecutor;
 import io.netty.util.concurrent.FutureListener;
 import io.netty.util.concurrent.ScheduledFuture;
-import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.ThreadingModel;
 import io.vertx.core.impl.EventLoopExecutor;
 import io.vertx.core.internal.ContextInternal;
-import io.vertx.core.internal.PromiseInternal;
-import io.vertx.core.internal.concurrent.OutboundMessageQueue;
 import io.vertx.core.internal.logging.Logger;
 import io.vertx.core.internal.logging.LoggerFactory;
+import io.vertx.core.internal.concurrent.WriteOp;
+import io.vertx.core.internal.streams.OutboundWriteStream;
+import io.vertx.core.internal.streams.WritableWrite;
+import io.vertx.core.internal.streams.WritePromise;
+import io.vertx.core.internal.streams.WriteResult;
 
 import java.io.IOException;
 import java.nio.channels.FileChannel;
@@ -34,7 +37,6 @@ import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Predicate;
 
 import static io.vertx.core.spi.metrics.Metrics.METRICS_ENABLED;
 
@@ -58,7 +60,7 @@ public class VertxConnection extends ConnectionBase {
   private static final int MAX_REGION_SIZE = 1024 * 1024;
 
   public final VoidChannelPromise voidPromise;
-  private final OutboundWriteQueue outboundMessageQueue;
+  private final OutboundWriteStream outboundWriteQueue;
 
   // State accessed exclusively from the event loop thread
   private Deque<Object> pending;
@@ -68,18 +70,14 @@ public class VertxConnection extends ConnectionBase {
   private boolean draining;
   private boolean channelWritable;
   private boolean paused;
-  private boolean autoRead;
 
   // State accessed exclusively from the event loop thread
   private ScheduledFuture<?> shutdownTimeout;
   private ChannelPromise shutdown;
-  private boolean closeSent;
+  private boolean closeForcibly;
+  private ChannelPromise closeSent;
 
   public VertxConnection(ContextInternal context, ChannelHandlerContext chctx) {
-    this(context, chctx, false);
-  }
-
-  public VertxConnection(ContextInternal context, ChannelHandlerContext chctx, boolean strictThreadMode) {
     super(context, chctx);
 
     EventLoopExecutor executor;
@@ -90,9 +88,8 @@ public class VertxConnection extends ConnectionBase {
     }
 
     this.channelWritable = chctx.channel().isWritable();
-    this.outboundMessageQueue = strictThreadMode ? new DirectOutboundMessageQueue() : new InternalMessageChannel(executor);
+    this.outboundWriteQueue = new ChannelOutboundWriteStream(executor);
     this.voidPromise = new VoidChannelPromise(chctx.channel(), false);
-    this.autoRead = true;
   }
 
   /**
@@ -113,6 +110,7 @@ public class VertxConnection extends ConnectionBase {
       if (shutdown == null) {
         ChannelPromise promise = chctx.newPromise();
         shutdown = promise;
+        closeForcibly = true;
         handleShutdown(shutdownEvent.timeout(), promise);
       } else {
         log.debug("Client shutdown after connection shutdown, ignoring ShutdownEvent");
@@ -139,7 +137,8 @@ public class VertxConnection extends ConnectionBase {
   }
 
   protected boolean supportsFileRegion() {
-    return vertx.transport().supportFileRegion() && !isSsl() &&!isTrafficShaped();
+    boolean sslChannel = chctx.pipeline().get(SslHandler.class) != null;
+    return vertx.transport().supportFileRegion() && !sslChannel && !isTrafficShaped();
   }
 
   /**
@@ -160,14 +159,14 @@ public class VertxConnection extends ConnectionBase {
   /**
    * Override the {@link ConnectionBase#close()} behavior to cooperate with the shutdown sequence.
    */
-  public final Future<Void> close() {
+  public final WriteResult close() {
     return shutdown(0L, TimeUnit.SECONDS);
   }
 
   /**
    * Calls {@link #shutdown(Duration)}
    */
-  public final Future<Void> shutdown(long timeout, TimeUnit unit) {
+  public final WriteResult shutdown(long timeout, TimeUnit unit) {
     return shutdown(Duration.of(timeout, unit.toChronoUnit()));
   }
 
@@ -177,7 +176,7 @@ public class VertxConnection extends ConnectionBase {
    * @param timeout the shutdown timeout
    * @return the future completed after the channel's closure
    */
-  public final Future<Void> shutdown(Duration timeout) {
+  public final WriteResult shutdown(Duration timeout) {
     if (timeout.isNegative()) {
       throw new IllegalArgumentException("Timeout must be >= 0");
     }
@@ -188,7 +187,7 @@ public class VertxConnection extends ConnectionBase {
     } else {
       exec.execute(() -> shutdown(timeout, promise));
     }
-    PromiseInternal<Void> p = context.promise();
+    WritableWrite p = new WritableWrite(context);
     promise.addListener(p);
     return p.future();
   }
@@ -230,9 +229,11 @@ public class VertxConnection extends ConnectionBase {
   }
 
   private void terminateClose(ChannelPromise promise) {
-    if (!closeSent) {
-      closeSent = true;
-      writeClose(promise);
+    if (closeSent == null) {
+      closeSent = promise;
+      if (!draining) {
+        writeClose(promise);
+      }
     } else {
       completeWhenChannelIsClosed(promise);
     }
@@ -248,13 +249,18 @@ public class VertxConnection extends ConnectionBase {
    * This method is exclusively called on the event-loop thread and relays a channel user event.
    */
   protected void writeClose(ChannelPromise promise) {
+    assert !draining;
+    ChannelPromise channelPromise = chctx.newPromise();
+    // Give a chance of pending message to be written
+    outboundWriteQueue.close();
     // Make sure everything is flushed out on close
-    ChannelPromise channelPromise = chctx
-      .newPromise()
-      .addListener((ChannelFutureListener) f -> {
-        chctx.close(promise);
-      });
-    writeToChannel(Unpooled.EMPTY_BUFFER, true, channelPromise);
+    unsafeWrite(Unpooled.EMPTY_BUFFER, true, channelPromise);
+    //
+    if (channelPromise.isDone() || closeForcibly) {
+      chctx.close(promise);
+    } else {
+      channelPromise.addListener((ChannelFutureListener) f -> chctx.close(promise));
+    }
   }
 
   protected void handleClosed() {
@@ -262,7 +268,7 @@ public class VertxConnection extends ConnectionBase {
     if (timeout != null) {
       timeout.cancel(false);
     }
-    outboundMessageQueue.close();
+    outboundWriteQueue.close();
     super.handleClosed();
   }
 
@@ -281,7 +287,7 @@ public class VertxConnection extends ConnectionBase {
   void channelWritabilityChanged() {
     channelWritable = chctx.channel().isWritable();
     if (channelWritable) {
-      outboundMessageQueue.tryDrain();
+      outboundWriteQueue.tryDrain();
     }
   }
 
@@ -293,18 +299,24 @@ public class VertxConnection extends ConnectionBase {
       reportBytesRead(msg);
     }
     read = true;
-    if (!reentrant && !paused && (pending == null || pending.isEmpty())) {
+    if (!reentrant) {
       // Fast path
       reentrant = true;
       try {
-        handleMessage(msg);
+        do {
+          handleMessage(msg);
+        }
+        while (pending != null && (msg = pending.poll()) != null);
       } finally {
         reentrant = false;
       }
       // The pending queue could be not empty at this stage if a pending message was added by calling handleMessage
       // Subsequent calls to read or readComplete will take care of these messages
     } else {
-      addPending(msg);
+      if (pending == null) {
+        pending = new ArrayDeque<>();
+      }
+      pending.add(msg);
     }
   }
 
@@ -312,66 +324,30 @@ public class VertxConnection extends ConnectionBase {
     read = false;
   }
 
-  private void addPending(Object msg) {
-    if (pending == null) {
-      pending = new ArrayDeque<>();
-    }
-    pending.add(msg);
-    if (!reentrant) {
-      checkPendingMessages();
-    }
-  }
-
   /**
    * This method is exclusively called by {@code VertxHandler} to signal read completion on the event-loop thread.
    */
   final void readComplete() {
     if (read) {
-      if (pending != null) {
-        checkPendingMessages();
-      }
       handleReadComplete();
       read = false;
       checkFlush();
-      checkAutoRead();
-    }
-  }
-
-  private void checkPendingMessages() {
-    Object msg;
-    reentrant = true;
-    try {
-      while (!paused && (msg = pending.poll()) != null) {
-        handleMessage(msg);
-      }
-    } finally {
-      reentrant = false;
     }
   }
 
   public final void doPause() {
     assert chctx.executor().inEventLoop();
-    paused = true;
+    if (!paused) {
+      paused = true;
+      chctx.channel().config().setAutoRead(false);
+    }
   }
 
   public final void doResume() {
     assert chctx.executor().inEventLoop();
-    if (!paused) {
-      return;
-    }
-    paused = false;
-    if (!read && pending != null && !pending.isEmpty()) {
-      read = true;
-      try {
-        checkPendingMessages();
-        handleReadComplete();
-      } finally {
-        read = false;
-        if (!draining) {
-          checkFlush();
-        }
-        checkAutoRead();
-      }
+    if (paused) {
+      paused = false;
+      chctx.channel().config().setAutoRead(true);
     }
   }
 
@@ -382,34 +358,27 @@ public class VertxConnection extends ConnectionBase {
     }
   }
 
-  private void checkAutoRead() {
-    if (autoRead) {
-      if (pending != null && pending.size() >= 8) {
-        autoRead = false;
-        chctx.channel().config().setAutoRead(false);
-      }
-    } else {
-      if (pending == null || pending.isEmpty()) {
-        autoRead = true;
-        chctx.channel().config().setAutoRead(true);
-      }
-    }
+  /**
+   * Like {@link #unsafeWrite(Object, boolean, ChannelPromise)} with flush = false.
+   */
+  public final ChannelPromise unsafeWrite(Object msg, Promise<Void> promise) {
+    return unsafeWrite(msg, false, promise);
   }
 
   /**
-   * Like {@link #write(Object, boolean, ChannelPromise)}.
+   * Like {@link #unsafeWrite(Object, boolean, ChannelPromise)}.
    */
-  public final ChannelPromise write(Object msg, boolean forceFlush, Promise<Void> promise) {
+  public final ChannelPromise unsafeWrite(Object msg, boolean flush, Promise<Void> promise) {
     ChannelPromise channelPromise = promise == null ? voidPromise : newChannelPromise(promise);
-    write(msg, forceFlush, channelPromise);
+    unsafeWrite(msg, flush, channelPromise);
     return channelPromise;
   }
 
   /**
-   * Like {@link #write(Object, boolean, ChannelPromise)}.
+   * Like {@link #unsafeWrite(Object, boolean, ChannelPromise)}.
    */
-  public final ChannelPromise write(Object msg, boolean forceFlush) {
-    return write(msg, forceFlush, voidPromise);
+  public final ChannelPromise unsafeWrite(Object msg, boolean flush) {
+    return unsafeWrite(msg, flush, voidPromise);
   }
 
   /**
@@ -418,15 +387,14 @@ public class VertxConnection extends ConnectionBase {
    * <p>This method directly writes to the channel pipeline and bypasses the outbound queue.</p>
    *
    * @param msg the message to write
-   * @param forceFlush flush when {@code true} or there is no read in progress
+   * @param flush flush when {@code true} or there is no read in progress
    * @param promise the promise receiving the completion event
    */
-  public final ChannelPromise write(Object msg, boolean forceFlush, ChannelPromise promise) {
+  public final ChannelPromise unsafeWrite(Object msg, boolean flush, ChannelPromise promise) {
     assert chctx.executor().inEventLoop();
     if (METRICS_ENABLED) {
       reportsBytesWritten(msg);
     }
-    boolean flush = (!read && !draining) || forceFlush;
     needsFlush = !flush;
     if (flush) {
       chctx.writeAndFlush(msg, promise);
@@ -449,10 +417,10 @@ public class VertxConnection extends ConnectionBase {
   }
 
   public final boolean writeToChannel(Object msg, boolean forceFlush, ChannelPromise promise) {
-    return writeToChannel(new MessageWrite() {
+    return writeToChannel(new WriteOp() {
       @Override
       public void write() {
-        VertxConnection.this.write(msg, forceFlush, promise);
+        unsafeWrite(msg, forceFlush, promise);
       }
 
       @Override
@@ -462,9 +430,12 @@ public class VertxConnection extends ConnectionBase {
     });
   }
 
-  // Write to channel boolean return for now is not used so avoids reading a volatile
-  public final boolean writeToChannel(MessageWrite msg) {
-    return outboundMessageQueue.write(msg);
+  public final void writeToChannel(WritePromise msg) {
+    outboundWriteQueue.add(msg);
+  }
+
+  public final boolean writeToChannel(WriteOp msg) {
+    return outboundWriteQueue.add(msg);
   }
 
   /**
@@ -496,7 +467,7 @@ public class VertxConnection extends ConnectionBase {
    * @return the write queue writability status
    */
   public boolean writeQueueFull() {
-    return !outboundMessageQueue.isWritable();
+    return !outboundWriteQueue.isWritable();
   }
 
   /**
@@ -546,50 +517,21 @@ public class VertxConnection extends ConnectionBase {
     return writeFuture;
   }
 
-  private interface OutboundWriteQueue {
-    boolean isWritable();
-    boolean write(MessageWrite msg);
-    boolean tryDrain();
-    void close();
-  }
-
-  private final class DirectOutboundMessageQueue implements OutboundWriteQueue {
-
-    @Override
-    public boolean isWritable() {
-      return channelWritable;
-    }
-
-    @Override
-    public boolean write(MessageWrite msg) {
-      msg.write();
-      return true;
-    }
-
-    @Override
-    public boolean tryDrain() {
-      handleWriteQueueDrained();
-      return false;
-    }
-
-    @Override
-    public void close() {
-    }
-  }
-
   /**
-   * Version of {@link OutboundMessageQueue} accessing internal connection base state.
+   * Version of {@link OutboundWriteStream} accessing internal connection base state.
    */
-  private class InternalMessageChannel extends OutboundMessageQueue<MessageWrite> implements Predicate<MessageWrite>, OutboundWriteQueue {
+  private class ChannelOutboundWriteStream extends OutboundWriteStream {
 
-    public InternalMessageChannel(io.vertx.core.internal.EventExecutor eventLoop) {
+    private boolean notClosing;
+
+    public ChannelOutboundWriteStream(io.vertx.core.internal.EventExecutor eventLoop) {
       super(eventLoop);
     }
 
     @Override
-    public boolean test(MessageWrite msg) {
+    protected boolean write(WriteOp op) {
       if (channelWritable) {
-        msg.write();
+        op.write();
         return true;
       } else {
         return false;
@@ -597,19 +539,28 @@ public class VertxConnection extends ConnectionBase {
     }
 
     @Override
-    protected void handleDispose(MessageWrite write) {
-      write.cancel(CLOSED_EXCEPTION);
+    protected void release(WriteOp op) {
+      if (channel.isActive()) {
+        op.write();
+      } else {
+        op.cancel(CLOSED_EXCEPTION);
+      }
     }
 
     @Override
-    protected void startDraining() {
+    protected void beforeDrain() {
+      notClosing = closeSent == null;
       draining = true;
     }
 
     @Override
-    protected void stopDraining() {
+    protected void afterDrain() {
       draining = false;
-      if (!read) {
+      ChannelPromise closePromise = closeSent;
+      boolean close = closePromise != null && notClosing;
+      if (close) {
+        writeClose(closePromise);
+      } else if (!read) {
         checkFlush();
       }
     }

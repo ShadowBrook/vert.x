@@ -18,6 +18,7 @@ import io.vertx.core.net.ServerSSLOptions;
 import io.vertx.tests.http.Http2TestBase;
 
 import java.time.Duration;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
@@ -76,6 +77,16 @@ public interface HttpConfigurator {
           return this;
         }
         @Override
+        public HttpClientConfigurator setValidateUri(boolean validateUri) {
+          options.setValidateUri(validateUri);
+          return this;
+        }
+        @Override
+        public HttpClientConfigurator setMultiplexingLimit(int limit) {
+          options.getHttp2Config().setMultiplexingLimit(limit);
+          return this;
+        }
+        @Override
         public HttpClientConfigurator setLocalAddress(String localAddress) {
           options.setLocalAddress(localAddress);
           return this;
@@ -108,6 +119,21 @@ public interface HttpConfigurator {
           // Trigger creation of lazy SSL options
           options.setKeyCertOptions(options.getKeyCertOptions());
           configurator.accept(options.getSslOptions());
+          return this;
+        }
+        @Override
+        public HttpClientConfigurator setSameOriginRedirectBlockedHeaders(Set<String> headers) {
+          options.setSameOriginRedirectBlockedHeaders(headers);
+          return this;
+        }
+        @Override
+        public HttpClientConfigurator setCrossOriginRedirectBlockedHeaders(Set<String> headers) {
+          options.setCrossOriginRedirectBlockedHeaders(headers);
+          return this;
+        }
+        @Override
+        public HttpClientConfigurator setMaxRedirectBufferSize(int maxRedirectBufferSize) {
+          options.setMaxRedirectBufferedSize(maxRedirectBufferSize);
           return this;
         }
         @Override
@@ -155,6 +181,11 @@ public interface HttpConfigurator {
         @Override
         public HttpServerConfigurator setMaxFormAttributeSize(int maxSize) {
           options.setMaxFormAttributeSize(maxSize);
+          return this;
+        }
+        @Override
+        public HttpServerConfigurator setMaxConcurrency(int maxConcurrency) {
+          options.getInitialSettings().setMaxConcurrentStreams(maxConcurrency);
           return this;
         }
         @Override

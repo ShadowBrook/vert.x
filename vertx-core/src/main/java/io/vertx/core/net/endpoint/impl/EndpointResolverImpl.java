@@ -12,6 +12,7 @@ package io.vertx.core.net.endpoint.impl;
 
 import io.vertx.core.Completable;
 import io.vertx.core.Future;
+import io.vertx.core.Promise;
 import io.vertx.core.internal.net.endpoint.EndpointResolverInternal;
 import io.vertx.core.net.endpoint.*;
 import io.vertx.core.internal.VertxInternal;
@@ -22,10 +23,12 @@ import io.vertx.core.internal.resource.ResourceManager;
 import io.vertx.core.spi.endpoint.EndpointResolver;
 import io.vertx.core.spi.endpoint.EndpointBuilder;
 
+import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -41,9 +44,11 @@ public class EndpointResolverImpl<S, A extends Address, N> implements EndpointRe
   private final LoadBalancer loadBalancer;
   private final EndpointResolver<A, N, S, ListOfServers> endpointResolver;
   private final ResourceManager<A, ManagedEndpoint> endpointManager;
-  private final long keepAliveMillis;
+  private final Duration keepAliveTimeout;
+  private final Duration maxKeepAlive;
 
-  public EndpointResolverImpl(VertxInternal vertx, EndpointResolver<A, N, S, ?> endpointResolver, LoadBalancer loadBalancer, long keepAliveMillis) {
+  public EndpointResolverImpl(VertxInternal vertx, EndpointResolver<A, N, S, ?> endpointResolver, LoadBalancer loadBalancer,
+                              Duration keepAliveTimeout, Duration maxKeepAlive) {
 
     if (loadBalancer == null) {
       loadBalancer = LoadBalancer.ROUND_ROBIN;
@@ -53,7 +58,8 @@ public class EndpointResolverImpl<S, A extends Address, N> implements EndpointRe
     this.loadBalancer = loadBalancer;
     this.endpointResolver = (EndpointResolver<A, N, S, ListOfServers>) endpointResolver;
     this.endpointManager = new ResourceManager<>();
-    this.keepAliveMillis = keepAliveMillis;
+    this.keepAliveTimeout = keepAliveTimeout;
+    this.maxKeepAlive = maxKeepAlive;
   }
 
   @Override
@@ -75,7 +81,13 @@ public class EndpointResolverImpl<S, A extends Address, N> implements EndpointRe
 
   @Override
   public Future<io.vertx.core.net.endpoint.Endpoint> resolveEndpoint(Address address) {
-    return vertx.future(promise -> lookupEndpoint(address, promise));
+    Promise<io.vertx.core.net.endpoint.Endpoint> promise = vertx.promise();
+    try {
+      lookupEndpoint(address, promise);
+    } catch (Throwable t) {
+      promise.tryFail(t);
+    }
+    return promise.future();
   }
 
   public void lookupEndpoint(Address address, Completable<Endpoint> promise) {
@@ -90,6 +102,7 @@ public class EndpointResolverImpl<S, A extends Address, N> implements EndpointRe
 
   private class EndpointImpl implements io.vertx.core.net.endpoint.Endpoint {
 
+    private final long creationTimestamp;
     private final AtomicLong lastAccessed;
     private final A address;
     private final S state;
@@ -98,6 +111,7 @@ public class EndpointResolverImpl<S, A extends Address, N> implements EndpointRe
       this.state = state;
       this.address = address;
       this.lastAccessed = lastAccessed;
+      this.creationTimestamp = lastAccessed.get();
     }
 
     @Override
@@ -123,8 +137,10 @@ public class EndpointResolverImpl<S, A extends Address, N> implements EndpointRe
 
   private class ManagedEndpoint extends ManagedResource {
 
+    private static final int ST_ACTIVE = 0, ST_REFRESHING = 1, ST_DISPOSED = 2;
+
     private final Future<EndpointImpl> endpoint;
-    private final AtomicBoolean disposed = new AtomicBoolean();
+    private final AtomicInteger state = new AtomicInteger();
 
     public ManagedEndpoint(Future<EndpointImpl> endpoint) {
       super();
@@ -140,21 +156,38 @@ public class EndpointResolverImpl<S, A extends Address, N> implements EndpointRe
 
     @Override
     protected void checkExpired() {
-      if (endpoint.succeeded() && keepAliveMillis > 0 && System.currentTimeMillis() - endpoint.result().lastAccessed.get() >= keepAliveMillis) {
-        if (disposed.compareAndSet(false, true)) {
-          decRefCount();
+      long now = System.currentTimeMillis();
+      if (endpoint.succeeded()) {
+        EndpointImpl value = endpoint.result();
+        if (now - value.lastAccessed.get() >= keepAliveTimeout.toMillis()) {
+          evict();
+        } else if (now - value.creationTimestamp >= maxKeepAlive.toMillis() && state.compareAndSet(ST_ACTIVE, ST_REFRESHING)) {
+          resolve(value.address).onComplete(ar -> {
+            if (ar.succeeded()) {
+              ManagedEndpoint fresh = new ManagedEndpoint(Future.succeededFuture(ar.result()));
+              fresh.incRefCount();
+              if (endpointManager.replace(value.address, this, fresh)) {
+                evict();
+              } else {
+                fresh.evict();
+              }
+            } else {
+              evict();
+            }
+          });
         }
+      }
+    }
+
+    void evict() {
+      if (state.getAndSet(ST_DISPOSED) != ST_DISPOSED) {
+        decRefCount();
       }
     }
 
     @Override
     public boolean incRefCount() {
       return super.incRefCount();
-    }
-
-    @Override
-    public boolean decRefCount() {
-      return super.decRefCount();
     }
   }
 
@@ -193,30 +226,32 @@ public class EndpointResolverImpl<S, A extends Address, N> implements EndpointRe
   };
 
   private ManagedEndpoint resolveAddress(A address) {
+    AtomicReference<ManagedEndpoint> replaced = new AtomicReference<>();
     Result sFuture = endpointManager.withResource(address, provider, managedEndpoint -> {
       Future<EndpointImpl> fut = managedEndpoint.endpoint;
       if (fut.succeeded()) {
         EndpointImpl endpoint = fut.result();
         if (!endpointResolver.isValid(endpoint.state)) {
+          replaced.set(managedEndpoint);
           Future<S> refresh = endpointResolver.refresh(address, endpoint.state);
           if (refresh != null) {
-            return new ManagedEndpoint(refresh.map(s -> new EndpointImpl(address, endpoint.lastAccessed, s)));
+            ManagedEndpoint refreshed = new ManagedEndpoint(refresh.map(s -> new EndpointImpl(address, endpoint.lastAccessed, s)));
+            refreshed.incRefCount();
+            return refreshed;
           } else {
-            // todo: should cleanup .... ????
             return null;
           }
         }
       }
       return managedEndpoint;
     }, fn);
+    // Evictions must happen outside the withResource method since they remove the resource from the map
+    ManagedEndpoint evicted = replaced.get();
+    if (evicted != null) {
+      evicted.evict();
+    }
     if (sFuture.created) {
-      sFuture.fut.onFailure(err -> {
-        if (sFuture.endpoint.disposed.compareAndSet(false, true)) {
-          // We need to call decRefCount outside the withEndpoint method, hence we need
-          // the Result class workaround
-          sFuture.endpoint.decRefCount();
-        }
-      });
+      sFuture.fut.onFailure(err -> sFuture.endpoint.evict());
     }
     return sFuture.endpoint;
   }

@@ -1,5 +1,6 @@
 package io.vertx.core.internal.http;
 
+import io.netty.buffer.ByteBufAllocator;
 import io.netty.handler.codec.DecoderResult;
 import io.vertx.codegen.annotations.CacheReturn;
 import io.vertx.codegen.annotations.Fluent;
@@ -116,6 +117,11 @@ public class HttpServerRequestWrapper extends HttpServerRequestInternal {
   }
 
   @Override
+  public <T> Future<T> contentDecoder(ContentDecoder<T> decoder) {
+    return delegate.contentDecoder(decoder);
+  }
+
+  @Override
   public long bytesRead() {
     return delegate.bytesRead();
   }
@@ -138,6 +144,11 @@ public class HttpServerRequestWrapper extends HttpServerRequestInternal {
   @Override
   public String getParamsCharset() {
     return delegate.getParamsCharset();
+  }
+
+  @Override
+  public MultiMap params() {
+    return delegate.params();
   }
 
   @Override
@@ -211,6 +222,16 @@ public class HttpServerRequestWrapper extends HttpServerRequestInternal {
   }
 
   @Override
+  public String getTrailer(String trailerName) {
+    return delegate.getTrailer(trailerName);
+  }
+
+  @Override
+  public MultiMap trailers() {
+    return delegate.trailers();
+  }
+
+  @Override
   @Fluent
   public HttpServerRequest customFrameHandler(Handler<HttpFrame> handler) {
     return delegate.customFrameHandler(handler);
@@ -268,6 +289,11 @@ public class HttpServerRequestWrapper extends HttpServerRequestInternal {
   @Override
   public ContextInternal context() {
     return delegate.context();
+  }
+
+  @Override
+  public ByteBufAllocator allocator() {
+    return delegate.allocator();
   }
 
   @Override

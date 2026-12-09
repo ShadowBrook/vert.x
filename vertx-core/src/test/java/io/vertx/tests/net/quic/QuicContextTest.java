@@ -16,7 +16,7 @@ import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.internal.ContextInternal;
 import io.vertx.core.internal.VertxInternal;
-import io.vertx.core.internal.quic.QuicConnectionInternal;
+import io.vertx.core.internal.net.QuicConnectionInternal;
 import io.vertx.core.net.*;
 import io.vertx.test.core.VertxTestBase;
 import org.junit.Assert;
@@ -121,7 +121,8 @@ public class QuicContextTest extends VertxTestBase {
     QuicConnection connection = Future.<QuicConnection>future(p -> workerContext.runOnContext(v -> client.connect(SocketAddress.inetSocketAddress(9999, "localhost")).onComplete(p))).await();
 
     connection.datagramHandler(buff -> {
-      Assert.assertSame(workerContext, Vertx.currentContext());
+      Assert.assertNotSame(workerContext, Vertx.currentContext());
+      Assert.assertTrue(Vertx.currentContext().isEventLoopContext());
       testComplete();
     });
     connection.writeDatagram(Buffer.buffer("ping")).await();

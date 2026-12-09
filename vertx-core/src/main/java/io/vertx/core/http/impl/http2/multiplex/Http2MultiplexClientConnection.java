@@ -70,6 +70,7 @@ public class Http2MultiplexClientConnection extends Http2MultiplexConnection<Htt
     this.evicted = false;
     this.decompressionSupported = decompressionSupported;
     this.creationTimestamp = System.currentTimeMillis();
+    refresh();
   }
 
   @Override
@@ -86,7 +87,7 @@ public class Http2MultiplexClientConnection extends Http2MultiplexConnection<Htt
     return clientMetrics;
   }
 
-  void refresh() {
+  private void refresh() {
     expirationTimestampMillis = keepAliveTimeoutMillis > 0 ? System.currentTimeMillis() + keepAliveTimeoutMillis : Long.MAX_VALUE;
   }
 
@@ -95,6 +96,12 @@ public class Http2MultiplexClientConnection extends Http2MultiplexConnection<Htt
   }
 
   void onInitialSettingsSent() {
+  }
+
+  @Override
+  void onStreamClosed(int streamId) {
+    super.onStreamClosed(streamId);
+    refresh();
   }
 
   @Override
@@ -199,8 +206,8 @@ public class Http2MultiplexClientConnection extends Http2MultiplexConnection<Htt
   }
 
   @Override
-  public void createStream(Http2ClientStream stream) throws Exception {
-    handler.createClientStream(stream);
+  public Throwable createStream(Http2ClientStream stream) {
+    return handler.createClientStream(stream);
   }
 
   @Override

@@ -65,17 +65,28 @@ public interface HttpClientRequest extends WriteStream<Buffer> {
   HttpClientRequest drainHandler(Handler<Void> handler);
 
   /**
-   * Override the request authority, when using HTTP/1.x this overrides the request {@code host} header, when using
-   * HTTP/2 this sets the {@code authority} pseudo header. When the port is a negative value, the default
-   * scheme port will be used.
+   * Override the request authority initially set by the client.
    *
-   * <p>The default request authority is the server host and port when connecting to the server.
+   * <ul>
+   *   <li>when using HTTP/1.x this overrides the request {@code host} header</li>
+   *   <li>when using HTTP/2 this sets the {@code authority} pseudo header</li>
+   * </lu>
+   *
+   * <p>When the port is a negative value, the default scheme port will be used.</p>
+   *
+   * <p>According to the protocol, it can set to {@code null} (although it is not common), e.g. an HTTP/2 request
+   * can have a null authority when it carries an {@code host} header.</p>
    *
    * @param authority override the request authority
    * @return a reference to this, so the API can be used fluently
    */
   @Fluent
   HttpClientRequest authority(HostAndPort authority);
+
+  /**
+   * @return the current request authority
+   */
+  HostAndPort authority();
 
   /**
    * Set the request to follow HTTP redirects up to {@link HttpClientOptions#getMaxRedirects()}.
@@ -105,6 +116,20 @@ public interface HttpClientRequest extends WriteStream<Buffer> {
    * @return the maximum number of HTTP redirections to follow
    */
   int getMaxRedirects();
+
+  /**
+   * @return the maximum size in bytes of the redirect buffer when redirecting QUERY requests
+   */
+  int maxRedirectBufferSize();
+
+  /**
+   * Set the maximum size of the redirect buffer in bytes when redirecting QUERY requests.
+   *
+   * @param maxRedirectBufferSize the maximum buffer size
+   * @return a reference to this, so the API can be used fluently
+   */
+  @Fluent
+  HttpClientRequest maxRedirectBufferSize(int maxRedirectBufferSize);
 
   /**
    * @return the number of followed redirections for the current HTTP request
@@ -142,7 +167,14 @@ public interface HttpClientRequest extends WriteStream<Buffer> {
   /**
    * @return the absolute URI corresponding to the HTTP request
    */
-  String absoluteURI();
+  default String absoluteURI() {
+    String uri = getURI();
+    if (uri.startsWith("http://") || uri.startsWith("https://")) {
+      return uri;
+    } else {
+      return (connection().isSsl() ? "https://" : "http://") + authority() + uri;
+    }
+  }
 
   /**
    * @return The URI of the request.
@@ -208,6 +240,56 @@ public interface HttpClientRequest extends WriteStream<Buffer> {
   @GenIgnore(GenIgnore.PERMITTED_TYPE)
   @Fluent
   HttpClientRequest putHeader(CharSequence name, Iterable<CharSequence> values);
+
+  /**
+   * Returns the HTTP trailers of this request, the map is created on the first call.
+   *
+   * <p> Calling this method commits the request to sending trailers when it ends: HTTP/1.x sends the request with
+   * chunked encoding, HTTP/2 and HTTP/3 end the stream with a trailers frame, even when no trailer has been added.
+   * Do not call this method unless trailers are actually written.
+   *
+   * <p> Ending the request fails and resets it when the trailers cannot be sent: an HTTP/1.x request whose
+   * head was sent without chunked encoding, an HTTP/1.x request declaring a content length or an HTTP/1.0 request,
+   * or trailers containing fields that cannot be trailers, such as framing, routing or authentication fields.
+   *
+   * @return The HTTP trailers
+   * @throws IllegalStateException for a {@code CONNECT} request
+   */
+  @CacheReturn
+  MultiMap trailers();
+
+  /**
+   * Put an HTTP trailer.
+   *
+   * <p> Like {@link #trailers()}, this commits the request to sending trailers when it ends.
+   *
+   * @param name  the trailer name
+   * @param value  the trailer value
+   * @return a reference to this, so the API can be used fluently
+   */
+  @Fluent
+  HttpClientRequest putTrailer(String name, String value);
+
+  /**
+   * Like {@link #putTrailer(String, String)} but using CharSequence
+   */
+  @GenIgnore(GenIgnore.PERMITTED_TYPE)
+  @Fluent
+  HttpClientRequest putTrailer(CharSequence name, CharSequence value);
+
+  /**
+   * Like {@link #putTrailer(String, String)} but providing multiple values via a String Iterable
+   */
+  @GenIgnore(GenIgnore.PERMITTED_TYPE)
+  @Fluent
+  HttpClientRequest putTrailer(String name, Iterable<String> values);
+
+  /**
+   * Like {@link #putTrailer(String, Iterable)} but with CharSequence Iterable
+   */
+  @GenIgnore(GenIgnore.PERMITTED_TYPE)
+  @Fluent
+  HttpClientRequest putTrailer(CharSequence name, Iterable<CharSequence> values);
 
   /**
    * Set the trace operation of this request.
@@ -314,7 +396,10 @@ public interface HttpClientRequest extends WriteStream<Buffer> {
    * <p> Use {@link HttpClientResponse#netSocket} to get a {@link NetSocket} for interacting
    * more conveniently with the server.
    *
-   * <p> HTTP/1.1 pipe-lined requests are not supported.f
+   * <p> HTTP/1.1 pipe-lined requests are not supported.
+   *
+   * <p> The request must not have content: the returned future is failed when the request is chunked or declares
+   * a {@code content-length} or {@code transfer-encoding} header.
    *
    * @return a future notified with the server response
    */
@@ -331,8 +416,7 @@ public interface HttpClientRequest extends WriteStream<Buffer> {
    * @return a future notified when the HTTP response is available
    */
   default Future<HttpClientResponse> send() {
-    end();
-    return response();
+    return end().compose(v -> response());
   }
 
   /**
@@ -341,8 +425,7 @@ public interface HttpClientRequest extends WriteStream<Buffer> {
    * @return a future notified when the HTTP response is available
    */
   default Future<HttpClientResponse> send(String body) {
-    end(body);
-    return response();
+    return end(body).compose(v -> response());
   }
 
   /**
@@ -351,8 +434,7 @@ public interface HttpClientRequest extends WriteStream<Buffer> {
    * @return a future notified when the HTTP response is available
    */
   default Future<HttpClientResponse> send(Buffer body) {
-    end(body);
-    return response();
+    return end(body).compose(v -> response());
   }
 
   /**
@@ -466,23 +548,21 @@ public interface HttpClientRequest extends WriteStream<Buffer> {
   }
 
   /**
-   * Reset this request:
+   * Reset this request, terminating the stream with the error {@code code}:
    * <p/>
    * <ul>
    *   <li>for HTTP/1.x, this closes the connection when the current request is inflight</li>
-   *   <li>for HTTP/2, this performs send an HTTP/2 reset frame with the specified error {@code code}</li>
-   *   <li>for HTTP/3, this is only effective if the stream has not been fully sent</li>
+   *   <li>for HTTP/2, this sends a reset frame with the specified error {@code code}</li>
+   *   <li>for HTTP/3, this cancels the request: the sending part of the underlying QUIC stream is reset with the
+   *   specified error {@code code}, or the response delivery is aborted when the request has already been fully sent</li>
    * </ul>
    * <p/>
-   * When the request has not yet been sent, the request will be aborted and false is returned as indicator.
-   * <p/>
-   * <p>
-   * Stream reset should be avoided because the implementation works partially for HTTP/3 and reset error codes depends on
-   * the version of the protocol, {@link #cancel()} should be used instead.
-   * </p>
+   * Stream reset should be avoided, unless a protocol specific error code must be sent (e.g. an HTTP/2 error code),
+   * because the error {@code code} depends on the protocol in use and is not even carried by HTTP/1.x,
+   * {@link #cancel()} should be used instead as it performs a reset with the standard cancel code of the protocol.
    *
    * @param code the error code
-   * @return {@code true} when reset has been performed
+   * @return a future completed when the reset has been performed, failed when the stream was already reset or ended
    */
   Future<Void> reset(long code);
 
@@ -498,19 +578,11 @@ public interface HttpClientRequest extends WriteStream<Buffer> {
   Future<Boolean> cancel();
 
   /**
-   * Reset this request:
-   * <p/>
-   * <ul>
-   *   <li>for HTTP/2, send an HTTP/2 reset frame with the specified error {@code code}</li>
-   *   <li>for HTTP/1.x, close the connection when the current request is inflight</li>
-   * </ul>
-   * <p/>
-   * When the request has not yet been sent, the request will be aborted and {@code false} is returned as indicator.
-   * <p/>
+   * Like {@link #reset(long)} with a {@code cause} attached to the error code.
    *
    * @param code the error code
    * @param cause an optional cause that can be attached to the error code
-   * @return true when reset has been performed
+   * @return a future completed when the reset has been performed, failed when the stream was already reset or ended
    */
   Future<Void> reset(long code, Throwable cause);
 

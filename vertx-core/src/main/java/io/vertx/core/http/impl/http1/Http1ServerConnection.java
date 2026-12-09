@@ -18,7 +18,6 @@ import io.netty.channel.ChannelPipeline;
 import io.netty.channel.ChannelPromise;
 import io.netty.channel.EventLoop;
 import io.netty.handler.codec.DecoderResult;
-import io.netty.handler.codec.Headers;
 import io.netty.handler.codec.http.*;
 import io.netty.handler.codec.http.HttpHeaders;
 import io.netty.handler.codec.http.websocketx.WebSocketDecoderConfig;
@@ -28,17 +27,18 @@ import io.netty.handler.codec.http.websocketx.WebSocketServerHandshakerFactory;
 import io.netty.handler.codec.http.websocketx.WebSocketVersion;
 import io.netty.util.ReferenceCountUtil;
 import io.vertx.core.*;
-import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.*;
 import io.vertx.core.http.impl.*;
+import io.vertx.core.http.impl.headers.HeadersAdaptor;
+import io.vertx.core.http.impl.headers.Http1xHeaders;
 import io.vertx.core.http.impl.websocket.ServerWebSocketHandshaker;
-import io.vertx.core.internal.buffer.BufferInternal;
 import io.vertx.core.internal.ContextInternal;
 import io.vertx.core.internal.PromiseInternal;
 import io.vertx.core.internal.http.QueryParamDecoder;
 import io.vertx.core.net.NetSocket;
 import io.vertx.core.net.ServerSSLOptions;
-import io.vertx.core.net.impl.MessageWrite;
+import io.vertx.core.internal.streams.WritePromise;
+import io.vertx.core.internal.streams.WriteResult;
 import io.vertx.core.net.impl.tcp.NetSocketImpl;
 import io.vertx.core.internal.tls.SslContextManager;
 import io.vertx.core.net.impl.VertxHandler;
@@ -91,16 +91,15 @@ public class Http1ServerConnection extends Http1Connection implements HttpServer
   private boolean wantClose;
   private Handler<HttpServerRequest> requestHandler;
   private Handler<HttpServerRequest> invalidRequestHandler;
+  private boolean createStream;
 
   public final HttpServerMetrics httpMetrics;
   private final TransportMetrics<?> transportMetrics;
   final boolean handle100ContinueAutomatically;
   final SslContextManager sslContextManager;
-  final boolean strictThreadMode;
 
   public Http1ServerConnection(ThreadingModel threadingModel,
                                Supplier<ContextInternal> streamContextSupplier,
-                               boolean strictThreadMode,
                                boolean handle100ContinueAutomatically,
                                ServerSSLOptions sslOptions,
                                SslContextManager sslContextManager,
@@ -117,7 +116,7 @@ public class Http1ServerConnection extends Http1Connection implements HttpServer
                                TracingPolicy tracingPolicy,
                                HttpServerMetrics<?, ?> httpMetrics,
                                TransportMetrics<?> transportMetrics) {
-    super(context, chctx, strictThreadMode && threadingModel == ThreadingModel.EVENT_LOOP);
+    super(context, chctx);
     this.serverOrigin = serverOrigin;
     this.streamContextSupplier = streamContextSupplier;
     this.maxFormAttributeSize = maxFormAttributeSize;
@@ -133,7 +132,6 @@ public class Http1ServerConnection extends Http1Connection implements HttpServer
     this.handle100ContinueAutomatically = handle100ContinueAutomatically;
     this.tracingPolicy = tracingPolicy;
     this.wantClose = false;
-    this.strictThreadMode = strictThreadMode && threadingModel == ThreadingModel.EVENT_LOOP;
     this.eagerCreateRequestQueue = threadingModel != ThreadingModel.EVENT_LOOP;
     this.sslOptions = sslOptions;
   }
@@ -163,8 +161,8 @@ public class Http1ServerConnection extends Http1Connection implements HttpServer
   }
 
   @Override
-  public Headers<CharSequence, CharSequence, ?> newHeaders() {
-    throw new UnsupportedOperationException();
+  public MultiMap newHeaders() {
+    return Http1xHeaders.httpHeaders();
   }
 
   @Override
@@ -178,7 +176,18 @@ public class Http1ServerConnection extends Http1Connection implements HttpServer
 
   @Override
   public HttpServerConnection streamHandler(Handler<HttpServerStream> handler) {
-    // This feature is not available for HTTP/1.1
+    if (handler != null) {
+      createStream = true;
+      requestHandler = request -> {
+        Http1ServerStream stream = (Http1ServerStream)request;
+        stream.init();
+        handler.handle(stream);
+        stream.handleHead();
+      };
+    } else {
+      createStream = false;
+      requestHandler = null;
+    }
     return this;
   }
 
@@ -210,12 +219,14 @@ public class Http1ServerConnection extends Http1Connection implements HttpServer
       // fast path type check vs concrete class
       DefaultHttpRequest request = (DefaultHttpRequest) msg;
       ContextInternal requestCtx = streamContextSupplier.get();
-      Http1ServerRequest req = new Http1ServerRequest(this, request, requestCtx);
+      Http1ServerRequest req = createStream ? new Http1ServerStream(this, request, requestCtx) : new Http1ServerRequest(this, request, requestCtx);
       if (eagerCreateRequestQueue) {
         req.resume();
       }
       requestInProgress = req;
       if (responseInProgress != null) {
+        req.pause();
+        enqueueRequest(req);
         doPause();
         return;
       }
@@ -223,8 +234,10 @@ public class Http1ServerConnection extends Http1Connection implements HttpServer
       responseInProgress = requestInProgress;
       wantClose = !keepAlive;
       req.handleBegin(keepAlive);
-      Handler<HttpServerRequest> handler = request.decoderResult().isSuccess() ? requestHandler : invalidRequestHandler;
-      req.context.emit(req, handler);
+      req.context.emit(req, r -> {
+        Handler<HttpServerRequest> handler = request.decoderResult().isSuccess() ? requestHandler : invalidRequestHandler;
+        handler.handle(req);
+      });
     } else {
       handleOther(msg);
     }
@@ -234,6 +247,8 @@ public class Http1ServerConnection extends Http1Connection implements HttpServer
     // concrete type check first
     if (msg instanceof DefaultHttpContent || msg instanceof HttpContent) {
       onContent(msg);
+    } else {
+      ReferenceCountUtil.release(msg);
     }
   }
 
@@ -243,40 +258,46 @@ public class Http1ServerConnection extends Http1Connection implements HttpServer
       handleError(content);
       return;
     }
-    Buffer buffer = BufferInternal.safeBuffer(content.content());
     Http1ServerRequest request = requestInProgress;
-    request.handleContent(buffer);
-    //TODO chunk trailers
+    request.handleContent(content.content());
     if (content instanceof LastHttpContent) {
+      HttpHeaders trailers = ((LastHttpContent) content).trailingHeaders();
+      if (!trailers.isEmpty()) {
+        request.handleTrailers(new HeadersAdaptor(trailers));
+      }
       onEnd();
     }
   }
 
   private void onEnd() {
-    boolean tryClose;
     Http1ServerRequest request = requestInProgress;
     requestInProgress = null;
-    tryClose = (wantClose || shutdownInitiated != null) && responseInProgress == null;
+    boolean tryClose = (wantClose || shutdownInitiated != null) && responseInProgress == null;
     request.handleEnd();
+    if (METRICS_ENABLED && httpMetrics != null) {
+      flushBytesRead();
+    }
     if (tryClose) {
       closeInternal();
     }
   }
 
-  void write(VertxHttpObject msg, Promise<Void> promise) {
-    writeToChannel(new MessageWrite() {
+  WriteResult write(VertxHttpObject msg) {
+    WritePromise write = new WritePromise(context) {
       @Override
       public void write() {
-        Http1ServerConnection.this.write(msg, false, promise);
+        if (msg instanceof HttpResponse) {
+          HttpResponse response = (HttpResponse) msg;
+          wantClose |= HTTP_1_0.equals(response.protocolVersion()) && !HttpUtil.isKeepAlive(response);
+        }
+        Http1ServerConnection.this.unsafeWrite(msg, false, this);
         if (msg.isEnded()) {
           responseComplete();
         }
       }
-      @Override
-      public void cancel(Throwable cause) {
-        promise.fail(cause);
-      }
-    });
+    };
+    writeToChannel(write);
+    return write;
   }
 
   void responseComplete() {
@@ -292,7 +313,7 @@ public class Http1ServerConnection extends Http1Connection implements HttpServer
         if (requestInProgress == request) {
           // Deferred
         } else {
-          Http1ServerRequest next = requestInProgress;
+          Http1ServerRequest next = request.next;
           if (next != null) {
             // Handle pipelined request
             handleNext(next);
@@ -316,10 +337,25 @@ public class Http1ServerConnection extends Http1Connection implements HttpServer
     wantClose |= !keepAlive;
     next.handleBegin(keepAlive);
     next.context.emit(next, next_ -> {
+      next.resume();
       Handler<HttpServerRequest> handler = next_.nettyRequest().decoderResult().isSuccess() ? requestHandler : invalidRequestHandler;
       handler.handle(next_);
     });
     doResume();
+  }
+
+  void resumeRequest(Http1ServerRequest request) {
+    if (responseInProgress == request) {
+      doResume();
+    }
+  }
+
+  private void enqueueRequest(Http1ServerRequest req) {
+    Http1ServerRequest tail = responseInProgress;
+    while (tail.next != null) {
+      tail = tail.next;
+    }
+    tail.next = req;
   }
 
   private void reportResponseComplete() {
@@ -343,27 +379,25 @@ public class Http1ServerConnection extends Http1Connection implements HttpServer
     return serverOrigin;
   }
 
-  void createWebSocket(Http1ServerRequest request, PromiseInternal<ServerWebSocketHandshake> promise) {
-    wantClose = false;
+  void createWebSocket(Http1ServerRequest request, FullHttpRequest fullRequest, PromiseInternal<ServerWebSocketHandshake> promise) {
     context.execute(() -> {
+      wantClose = false;
       if (request != responseInProgress) {
         promise.fail("Invalid request");
-      } else if (!(request.nettyRequest() instanceof FullHttpRequest)) {
-        promise.fail(new IllegalStateException());
       } else {
         WebSocketServerHandshaker handshaker;
         try {
-          handshaker = createHandshaker(request);
+          handshaker = createHandshaker(request, fullRequest);
         } catch (WebSocketHandshakeException e) {
           promise.fail(e);
           return;
         }
-        promise.complete(new ServerWebSocketHandshaker(request, handshaker, webSocketConfig, registerWebSocketWriteHandlers));
+        promise.complete(new ServerWebSocketHandshaker(request, fullRequest, handshaker, webSocketConfig, registerWebSocketWriteHandlers));
       }
     });
   }
 
-  public WebSocketServerHandshaker createHandshaker(Http1ServerRequest request) throws WebSocketHandshakeException {
+  public WebSocketServerHandshaker createHandshaker(Http1ServerRequest request, FullHttpRequest fullRequest) throws WebSocketHandshakeException {
     // As a fun part, Firefox 6.0.2 supports Websockets protocol '7'. But,
     // it doesn't send a normal 'Connection: Upgrade' header. Instead it
     // sends: 'Connection: keep-alive, Upgrade'. Brilliant.
@@ -400,7 +434,7 @@ public class Http1ServerConnection extends Http1Connection implements HttpServer
       .closeOnProtocolViolation(false)
       .build();
     WebSocketServerHandshakerFactory factory = new WebSocketServerHandshakerFactory(wsURL, subProtocols, config);
-    WebSocketServerHandshaker shake = factory.newHandshaker(request.nettyRequest());
+    WebSocketServerHandshaker shake = factory.newHandshaker(fullRequest);
     if (shake != null) {
       return shake;
     }
@@ -487,31 +521,37 @@ public class Http1ServerConnection extends Http1Connection implements HttpServer
     }
   }
 
-  void write100Continue(Promise<Void> promise) {
-    write(new VertxFullHttpResponse(
+  Future<Void> write100Continue() {
+    return write(new VertxFullHttpResponse(
       false,
       HTTP_1_1,
       CONTINUE,
       Unpooled.buffer(0),
       DefaultHttpHeadersFactory.headersFactory().newHeaders(),
       DefaultHttpHeadersFactory.trailersFactory().newHeaders(),
-      false), promise);
+      false));
   }
 
-  void write103EarlyHints(HttpHeaders headers, Promise<Void> promise) {
-    write(new VertxFullHttpResponse(false,
+  Future<Void> write103EarlyHints(HttpHeaders headers) {
+    return write(new VertxFullHttpResponse(false,
       HTTP_1_1,
       HttpResponseStatus.EARLY_HINTS,
       Unpooled.buffer(0),
       headers,
       EmptyHttpHeaders.INSTANCE,
-      false), promise);
+      false));
   }
 
   protected void handleClosed() {
     Http1ServerRequest responseInProgress = this.responseInProgress;
-    if (responseInProgress != null) {
-      responseInProgress.handleException(HttpUtils.CONNECTION_CLOSED_EXCEPTION);
+    Http1ServerRequest requestInProgress = this.requestInProgress;
+    for (Http1ServerRequest req = responseInProgress; req != null;req = req.next) {
+      if (req.response() != null) {
+        req.handleClosed();
+      }
+    }
+    if (requestInProgress != null && responseInProgress == null && requestInProgress.response() != null) {
+      requestInProgress.handleClosed();
     }
     super.handleClosed();
   }
@@ -521,13 +561,15 @@ public class Http1ServerConnection extends Http1Connection implements HttpServer
     boolean ret = super.handleException(t);
     Http1ServerRequest responseInProgress = this.responseInProgress;
     Http1ServerRequest requestInProgress = this.requestInProgress;
-    if (requestInProgress != null) {
+    for (Http1ServerRequest req = responseInProgress;req != null;req = req.next) {
+      if (req.response() != null) {
+        req.reportMetricsFailed = true;
+        req.handleException(t);
+      }
+    }
+    if (requestInProgress != null && responseInProgress == null && requestInProgress.response() != null) {
       requestInProgress.reportMetricsFailed = true;
       requestInProgress.handleException(t);
-    }
-    if (responseInProgress != null && responseInProgress != requestInProgress) {
-      responseInProgress.reportMetricsFailed = true;
-      responseInProgress.handleException(t);
     }
     return ret;
   }

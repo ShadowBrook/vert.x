@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2011-2020 Contributors to the Eclipse Foundation
+ * Copyright (c) 2011-2026 Contributors to the Eclipse Foundation
  *
  * This program and the accompanying materials are made available under the
  * terms of the Eclipse Public License 2.0 which is available at
@@ -13,16 +13,19 @@ package io.vertx.tests.deployment;
 
 import io.netty.channel.EventLoop;
 import io.vertx.core.*;
-import io.vertx.core.impl.VirtualThreadSupport;
+import io.vertx.core.impl.JdkDependent;
 import io.vertx.core.internal.ContextInternal;
 import io.vertx.core.internal.VertxInternal;
+import io.vertx.core.file.FileProps;
 import io.vertx.core.internal.deployment.DeploymentContext;
 import io.vertx.core.json.JsonObject;
+import io.vertx.test.core.Checkpoint;
 import io.vertx.test.core.TestUtils;
-import io.vertx.test.core.VertxTestBase;
+import io.vertx.test.core.VertxTestBase2;
 import io.vertx.tests.vertx.VertxTest;
 import org.junit.Assert;
 import org.junit.Assume;
+import org.junit.Before;
 import org.junit.Ignore;
 import org.junit.Test;
 
@@ -47,18 +50,17 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
+import static io.vertx.test.core.FutureAssert.assertThat;
+
 /**
  *
  * @author <a href="http://tfox.org">Tim Fox</a>
  */
-public class DeploymentTest extends VertxTestBase {
+public class DeploymentTest extends VertxTestBase2 {
 
-  public DeploymentTest() {
-    super(ReportMode.FORBIDDEN);
-  }
-
-  public void setUp() throws Exception {
-    super.setUp();
+  @Before
+  public void setUp(Vertx vertx) throws Exception {
+    super.setUp(vertx);
     TestVerticle.instanceCount.set(0);
   }
 
@@ -189,80 +191,64 @@ public class DeploymentTest extends VertxTestBase {
   @Test
   public void testDeployFromTestThread() throws Exception {
     MyVerticle verticle = new MyVerticle();
-    vertx.deployVerticle(verticle).onComplete(ar -> {
-      assertDeployment(1, verticle, null, ar);
-      Assert.assertFalse(verticle.startContext.isWorkerContext());
-      Assert.assertTrue(verticle.startContext.isEventLoopContext());
-      testComplete();
-    });
-    await();
+    String id = vertx.deployVerticle(verticle).await();
+    assertDeployment(1, verticle, null, id);
+    Assert.assertFalse(verticle.startContext.isWorkerContext());
+    Assert.assertTrue(verticle.startContext.isEventLoopContext());
   }
 
   @Test
   public void testDeployFromTestThreadNoHandler() throws Exception {
     MyVerticle verticle = new MyVerticle();
     vertx.deployVerticle(verticle);
-    assertWaitUntil(() -> vertx.deploymentIDs().size() == 1);
+    TestUtils.assertWaitUntil(() -> vertx.deploymentIDs().size() == 1);
   }
 
   @Test
   public void testDeployWithConfig() throws Exception {
     MyVerticle verticle = new MyVerticle();
     JsonObject config = generateJSONObject();
-    vertx.deployVerticle(verticle, new DeploymentOptions().setConfig(config)).onComplete(ar -> {
-      assertDeployment(1, verticle, config, ar);
-      testComplete();
-    });
-    await();
+    String id = vertx.deployVerticle(verticle, new DeploymentOptions().setConfig(config)).await();
+    assertDeployment(1, verticle, config, id);
   }
 
   @Test
   public void testDeployFromContext() throws Exception {
     MyVerticle verticle = new MyVerticle();
-    vertx.deployVerticle(verticle).onComplete(ar -> {
-      Assert.assertTrue(ar.succeeded());
-      Context ctx = Vertx.currentContext();
-      MyVerticle verticle2 = new MyVerticle();
-      vertx.deployVerticle(verticle2).onComplete(ar2 -> {
-        assertDeployment(2, verticle2, null, ar2);
-        Context ctx2 = Vertx.currentContext();
-        Assert.assertEquals(ctx, ctx2);
-        testComplete();
-      });
-    });
-    await();
+    vertx.deployVerticle(verticle)
+      .compose(id -> {
+        Context ctx = Vertx.currentContext();
+        MyVerticle verticle2 = new MyVerticle();
+        return vertx.deployVerticle(verticle2)
+          .peek(id2 -> {
+            assertDeployment(2, verticle2, null, id2);
+            Context ctx2 = Vertx.currentContext();
+            Assert.assertEquals(ctx, ctx2);
+          });
+      })
+      .await();
   }
 
   @Test
   public void testDeployWorkerFromTestThread() throws Exception {
     MyVerticle verticle = new MyVerticle();
-    vertx.deployVerticle(verticle, new DeploymentOptions().setThreadingModel(ThreadingModel.WORKER)).onComplete(ar -> {
-      assertDeployment(1, verticle, null, ar);
-      Assert.assertTrue(verticle.startContext.isWorkerContext());
-      vertx.undeploy(ar.result()).onComplete(ar2 -> {
-        Assert.assertTrue(ar2.succeeded());
-        Assert.assertEquals(verticle.startContext, verticle.stopContext);
-        testComplete();
-      });
-    });
-    await();
+    String id = vertx.deployVerticle(verticle, new DeploymentOptions().setThreadingModel(ThreadingModel.WORKER)).await();
+    assertDeployment(1, verticle, null, id);
+    Assert.assertTrue(verticle.startContext.isWorkerContext());
+    vertx.undeploy(id).await();
+    Assert.assertEquals(verticle.startContext, verticle.stopContext);
   }
 
   @Test
   public void testDeployWorkerWithConfig() throws Exception {
     MyVerticle verticle = new MyVerticle();
     JsonObject conf = generateJSONObject();
-    vertx.deployVerticle(verticle, new DeploymentOptions().setConfig(conf).setThreadingModel(ThreadingModel.WORKER)).onComplete(ar -> {
-      assertDeployment(1, verticle, conf, ar);
-      Assert.assertTrue(verticle.startContext.isWorkerContext());
-      Assert.assertFalse(verticle.startContext.isEventLoopContext());
-      vertx.undeploy(ar.result()).onComplete(ar2 -> {
-        Assert.assertTrue(ar2.succeeded());
-        Assert.assertEquals(verticle.startContext, verticle.stopContext);
-        testComplete();
-      });
-    });
-    await();
+    String id = vertx.deployVerticle(verticle, new DeploymentOptions().setConfig(conf).setThreadingModel(ThreadingModel.WORKER)).await();
+    assertDeployment(1, verticle, conf, id);
+    Assert.assertTrue(verticle.startContext.isWorkerContext());
+    Assert.assertFalse(verticle.startContext.isEventLoopContext());
+    vertx.undeploy(id).await();
+    Assert.assertEquals(verticle.startContext, verticle.stopContext);
   }
 
   @Test
@@ -270,34 +256,32 @@ public class DeploymentTest extends VertxTestBase {
     Assert.assertFalse(Context.isOnVertxThread());
     Verticle verticle = new AbstractVerticle() {
       @Override
-      public void start() throws Exception {
+      public void start() {
         Assert.assertTrue(Context.isOnVertxThread());
         Assert.assertTrue(Context.isOnWorkerThread());
         Assert.assertFalse(Context.isOnEventLoopThread());
       }
 
       @Override
-      public void stop() throws Exception {
+      public void stop() {
         Assert.assertTrue(Context.isOnVertxThread());
         Assert.assertTrue(Context.isOnWorkerThread());
         Assert.assertFalse(Context.isOnEventLoopThread());
       }
     };
     vertx.deployVerticle(verticle, new DeploymentOptions().setThreadingModel(ThreadingModel.WORKER))
-      .onComplete(TestUtils.onSuccess(res -> {
+      .compose(res -> {
         Assert.assertTrue(Context.isOnVertxThread());
         Assert.assertFalse(Context.isOnWorkerThread());
         Assert.assertTrue(Context.isOnEventLoopThread());
-        vertx.undeploy(res)
-          .onComplete(TestUtils.onSuccess(res2 -> {
-            Assert.assertTrue(Context.isOnVertxThread());
-            Assert.assertFalse(Context.isOnWorkerThread());
-            Assert.assertTrue(Context.isOnEventLoopThread());
-            testComplete();
-          }));
-      }));
-
-    await();
+        return vertx.undeploy(res);
+      })
+      .peek(res2 -> {
+        Assert.assertTrue(Context.isOnVertxThread());
+        Assert.assertFalse(Context.isOnWorkerThread());
+        Assert.assertTrue(Context.isOnEventLoopThread());
+      })
+      .await();
   }
 
   @Test
@@ -319,20 +303,18 @@ public class DeploymentTest extends VertxTestBase {
       }
     };
     vertx.deployVerticle(verticle)
-      .onComplete(TestUtils.onSuccess(res -> {
+      .compose(res -> {
         Assert.assertTrue(Context.isOnVertxThread());
         Assert.assertFalse(Context.isOnWorkerThread());
         Assert.assertTrue(Context.isOnEventLoopThread());
-        vertx.undeploy(res)
-          .onComplete(TestUtils.onSuccess(res2 -> {
-            Assert.assertTrue(Context.isOnVertxThread());
-            Assert.assertFalse(Context.isOnWorkerThread());
-            Assert.assertTrue(Context.isOnEventLoopThread());
-            testComplete();
-          }));
-      }));
-
-    await();
+        return vertx.undeploy(res);
+      })
+      .peek(res2 -> {
+        Assert.assertTrue(Context.isOnVertxThread());
+        Assert.assertFalse(Context.isOnWorkerThread());
+        Assert.assertTrue(Context.isOnEventLoopThread());
+      })
+      .await();
   }
 
   @Test
@@ -348,18 +330,22 @@ public class DeploymentTest extends VertxTestBase {
   private void testDeployFromThrowableInStart(int startAction, Class<? extends Throwable> expectedThrowable) throws Exception {
     MyVerticle verticle = new MyVerticle();
     MyVerticle verticle2 = new MyVerticle(startAction, MyVerticle.NOOP);
-    vertx.deployVerticle(verticle).onComplete(TestUtils.onSuccess(v -> {
-      Context ctx = Vertx.currentContext();
-      vertx.deployVerticle(verticle2).onComplete(TestUtils.onFailure(err -> {
-        Assert.assertEquals(expectedThrowable, err.getClass());
-        Assert.assertEquals("FooBar!", err.getMessage());
-        Assert.assertEquals(1, vertx.deploymentIDs().size());
-        Context ctx2 = Vertx.currentContext();
-        Assert.assertEquals(ctx, ctx2);
-        testComplete();
-      }));
-    }));
-    await();
+    vertx.deployVerticle(verticle)
+      .compose(v -> {
+        Context ctx = Vertx.currentContext();
+        return vertx.deployVerticle(verticle2)
+          .transform(ar -> {
+            Assert.assertTrue(ar.failed());
+            Throwable err = ar.cause();
+            Assert.assertEquals(expectedThrowable, err.getClass());
+            Assert.assertEquals("FooBar!", err.getMessage());
+            Assert.assertEquals(1, vertx.deploymentIDs().size());
+            Context ctx2 = Vertx.currentContext();
+            Assert.assertEquals(ctx, ctx2);
+            return Future.succeededFuture();
+          });
+      })
+      .await();
     Assert.assertTrue(((Promise<?>)verticle2.completion).future().isComplete());
   }
 
@@ -375,60 +361,51 @@ public class DeploymentTest extends VertxTestBase {
 
   private void testDeployFromContextThrowableInStop(int stopAction, Class<? extends Throwable> expectedThrowable) throws Exception {
     MyVerticle verticle = new MyVerticle();
-    vertx.deployVerticle(verticle).onComplete(TestUtils.onSuccess(id1 -> {
-      Context ctx = Vertx.currentContext();
-      MyVerticle verticle2 = new MyVerticle(MyVerticle.NOOP, stopAction);
-      vertx.deployVerticle(verticle2).onComplete(TestUtils.onSuccess(id2 -> {
-        vertx.undeploy(id2).onComplete(TestUtils.onFailure(err -> {
-          Assert.assertEquals(expectedThrowable, err.getClass());
-          Assert.assertEquals("BooFar!", err.getMessage());
-          Assert.assertEquals(1, vertx.deploymentIDs().size());
-          Assert.assertEquals(ctx, Vertx.currentContext());
-          testComplete();
-        }));
-      }));
-    }));
-    await();
+    vertx.deployVerticle(verticle)
+      .compose(id1 -> {
+        Context ctx = Vertx.currentContext();
+        MyVerticle verticle2 = new MyVerticle(MyVerticle.NOOP, stopAction);
+        return vertx.deployVerticle(verticle2)
+          .compose(id2 -> vertx.undeploy(id2))
+          .transform(ar -> {
+            Assert.assertTrue(ar.failed());
+            Throwable err = ar.cause();
+            Assert.assertEquals(expectedThrowable, err.getClass());
+            Assert.assertEquals("BooFar!", err.getMessage());
+            Assert.assertEquals(1, vertx.deploymentIDs().size());
+            Assert.assertEquals(ctx, Vertx.currentContext());
+            return Future.succeededFuture();
+          });
+      })
+      .await();
   }
 
   @Test
   public void testUndeploy() throws Exception {
     MyVerticle verticle = new MyVerticle();
-    vertx.deployVerticle(verticle).onComplete(TestUtils.onSuccess(id -> {
-      vertx.undeploy(id).onComplete(TestUtils.onSuccess(v -> {
-        Assert.assertFalse(vertx.deploymentIDs().contains(id));
-        Assert.assertEquals(verticle.startContext, verticle.stopContext);
-        Context currentContext = Vertx.currentContext();
-        Assert.assertNotSame(currentContext, verticle.startContext);
-        testComplete();
-      }));
-    }));
-    await();
+    String id = vertx.deployVerticle(verticle).await();
+    vertx.undeploy(id).await();
+    Assert.assertFalse(vertx.deploymentIDs().contains(id));
+    Assert.assertEquals(verticle.startContext, verticle.stopContext);
   }
 
   @Test
   public void testUndeployTwice() {
     MyVerticle verticle = new MyVerticle();
-    vertx.deployVerticle(verticle).onComplete(TestUtils.onSuccess(id -> {
-      vertx.undeploy(id).onComplete(TestUtils.onSuccess(v -> {
-        vertx.undeploy(id).onComplete(TestUtils.onFailure(err -> {
-          Assert.assertTrue(err instanceof IllegalStateException);
-          testComplete();
-        }));
-      }));
-    }));
-    await();
+    String id = vertx.deployVerticle(verticle).await();
+    vertx.undeploy(id).await();
+    assertThat(vertx.undeploy(id))
+      .isFailure()
+      .asInstanceOf(IllegalStateException.class)
+      .await();
   }
 
   @Test
   public void testUndeployInvalidID() {
-    vertx
-      .undeploy("uqhwdiuhqwd")
-      .onComplete(TestUtils.onFailure(err -> {
-        Assert.assertTrue(err instanceof IllegalStateException);
-        testComplete();
-      }));
-    await();
+    assertThat(vertx.undeploy("uqhwdiuhqwd"))
+      .isFailure()
+      .asInstanceOf(IllegalStateException.class)
+      .await();
   }
 
   @Test
@@ -443,13 +420,12 @@ public class DeploymentTest extends VertxTestBase {
 
   private void testDeployThrowableInStart(int startAction, Class<? extends Throwable> expectedThrowable) throws Exception {
     MyVerticle verticle = new MyVerticle(startAction, MyVerticle.NOOP);
-    vertx.deployVerticle(verticle).onComplete(TestUtils.onFailure(err -> {
-      Assert.assertEquals(expectedThrowable, err.getClass());
-      Assert.assertEquals("FooBar!", err.getMessage());
-      Assert.assertTrue(vertx.deploymentIDs().isEmpty());
-      testComplete();
-    }));
-    await();
+    Throwable err = assertThat(vertx.deployVerticle(verticle))
+      .isFailure()
+      .await();
+    Assert.assertEquals(expectedThrowable, err.getClass());
+    Assert.assertEquals("FooBar!", err.getMessage());
+    Assert.assertTrue(vertx.deploymentIDs().isEmpty());
   }
 
   @Test
@@ -464,69 +440,60 @@ public class DeploymentTest extends VertxTestBase {
 
   private void testUndeployThrowableInStop(int stopAction, Class<? extends Throwable> expectedThrowable) throws Exception {
     MyVerticle verticle = new MyVerticle(MyVerticle.NOOP, stopAction);
-    vertx.deployVerticle(verticle).onComplete(TestUtils.onSuccess(id -> {
-      vertx.undeploy(id).onComplete(TestUtils.onFailure(err -> {
-        Assert.assertEquals(expectedThrowable, err.getClass());
-        Assert.assertEquals("BooFar!", err.getMessage());
-        Assert.assertTrue(vertx.deploymentIDs().isEmpty());
-        testComplete();
-      }));
-    }));
-    await();
+    String id = vertx.deployVerticle(verticle).await();
+    Throwable err = assertThat(vertx.undeploy(id))
+      .isFailure()
+      .await();
+    Assert.assertEquals(expectedThrowable, err.getClass());
+    Assert.assertEquals("BooFar!", err.getMessage());
+    Assert.assertTrue(vertx.deploymentIDs().isEmpty());
   }
 
   @Test
   public void testDeployUndeployMultiple() throws Exception {
     int num = 10;
-    CountDownLatch deployLatch = new CountDownLatch(num);
+    List<Future<String>> deployments = new ArrayList<>();
     for (int i = 0; i < num; i++) {
-      MyVerticle verticle = new MyVerticle();
-      vertx.deployVerticle(verticle).onComplete(TestUtils.onSuccess(id -> {
-        Assert.assertTrue(vertx.deploymentIDs().contains(id));
-        deployLatch.countDown();
-      }));
+      deployments.add(vertx.deployVerticle(new MyVerticle()));
     }
-    Assert.assertTrue(deployLatch.await(10, TimeUnit.SECONDS));
+    Future.all(deployments).await();
     Assert.assertEquals(num, vertx.deploymentIDs().size());
-    CountDownLatch undeployLatch = new CountDownLatch(num);
-    for (String deploymentID: vertx.deploymentIDs()) {
-      vertx.undeploy(deploymentID).onComplete(TestUtils.onSuccess(v -> {
-        Assert.assertFalse(vertx.deploymentIDs().contains(deploymentID));
-        undeployLatch.countDown();
-      }));
+    for (Future<String> deployment : deployments) {
+      Assert.assertTrue(vertx.deploymentIDs().contains(deployment.result()));
     }
-    Assert.assertTrue(undeployLatch.await(10, TimeUnit.SECONDS));
+    List<Future<Void>> undeployments = new ArrayList<>();
+    for (String deploymentID: vertx.deploymentIDs()) {
+      undeployments.add(vertx.undeploy(deploymentID));
+    }
+    Future.all(undeployments).await();
     Assert.assertTrue(vertx.deploymentIDs().isEmpty());
   }
 
-  @Test(expected = VertxException.class)
+  @Test
   public void testDeployInstanceSetInstances() throws Exception {
-    vertx.deployVerticle(new MyVerticle(), new DeploymentOptions().setInstances(2)).await();
+    assertThat(vertx.deployVerticle(new MyVerticle(), new DeploymentOptions().setInstances(2)))
+      .isFailure()
+      .asInstanceOf(VertxException.class)
+      .await();
   }
 
   @Test
   public void testDeployUsingClassName() throws Exception {
-    vertx.deployVerticle("java:" + TestVerticle.class.getCanonicalName())
-      .onComplete(TestUtils.onSuccess(id -> testComplete()));
-    await();
+    vertx.deployVerticle("java:" + TestVerticle.class.getCanonicalName()).await();
   }
 
   @Test
   public void testDeployUsingClassAndConfig() throws Exception {
     JsonObject config = generateJSONObject();
-    vertx.deployVerticle("java:" + TestVerticle.class.getCanonicalName(), new DeploymentOptions().setConfig(config))
-      .onComplete(TestUtils.onSuccess(id -> testComplete()));
-    await();
+    vertx.deployVerticle("java:" + TestVerticle.class.getCanonicalName(), new DeploymentOptions().setConfig(config)).await();
   }
 
   @Test
   public void testDeployUsingClassFails() throws Exception {
-    vertx.deployVerticle("java:uhqwuhiqwduhwd")
-      .onComplete(TestUtils.onFailure(err -> {
-        Assert.assertTrue(err instanceof ClassNotFoundException);
-        testComplete();
-      }));
-    await();
+    assertThat(vertx.deployVerticle("java:uhqwuhiqwduhwd"))
+      .isFailure()
+      .asInstanceOf(ClassNotFoundException.class)
+      .await();
   }
 
   @Test
@@ -536,8 +503,6 @@ public class DeploymentTest extends VertxTestBase {
       DeploymentOptions options = new DeploymentOptions().setInstances(numInstances);
       AtomicInteger deployCount = new AtomicInteger();
       AtomicInteger undeployCount = new AtomicInteger();
-      AtomicInteger deployHandlerCount = new AtomicInteger();
-      AtomicInteger undeployHandlerCount = new AtomicInteger();
       vertx.eventBus().<String>consumer("tvstarted").handler(msg -> {
         deployCount.incrementAndGet();
       });
@@ -545,25 +510,15 @@ public class DeploymentTest extends VertxTestBase {
         undeployCount.incrementAndGet();
         msg.reply("whatever");
       });
-      CountDownLatch deployLatch = new CountDownLatch(1);
-      vertx.deployVerticle(TestVerticle2.class.getCanonicalName(), options).onComplete(TestUtils.onSuccess(depID -> {
-          Assert.assertEquals(1, deployHandlerCount.incrementAndGet());
-          deployLatch.countDown();
-      }));
-      TestUtils.awaitLatch(deployLatch);
-      assertWaitUntil(() -> deployCount.get() == numInstances);
+      vertx.deployVerticle(TestVerticle2.class.getCanonicalName(), options).await();
+      TestUtils.assertWaitUntil(() -> deployCount.get() == numInstances);
       Assert.assertEquals(1, vertx.deploymentIDs().size());
       DeploymentContext deployment = ((VertxInternal) vertx).deploymentManager().deployment(vertx.deploymentIDs().iterator().next());
       Set<Deployable> verticles = deployment.deployment().instances();
       Assert.assertEquals(numInstances, verticles.size());
-      CountDownLatch undeployLatch = new CountDownLatch(1);
       Assert.assertEquals(numInstances, deployCount.get());
-      vertx.undeploy(deployment.id()).onComplete(TestUtils.onSuccess(v -> {
-        Assert.assertEquals(1, undeployHandlerCount.incrementAndGet());
-        undeployLatch.countDown();
-      }));
-      TestUtils.awaitLatch(undeployLatch);
-      assertWaitUntil(() -> deployCount.get() == numInstances);
+      vertx.undeploy(deployment.id()).await();
+      TestUtils.assertWaitUntil(() -> deployCount.get() == numInstances);
       Assert.assertTrue(vertx.deploymentIDs().isEmpty());
     } finally {
       TestVerticle2.contexts.clear();
@@ -581,41 +536,36 @@ public class DeploymentTest extends VertxTestBase {
   }
 
   private void testDeployClassNotFound(String className) throws Exception {
-    vertx.deployVerticle(className).onComplete(TestUtils.onFailure(err -> {
-      // No prefix or suffix so should be interpreted as a java class
-      Assert.assertTrue(err instanceof ClassNotFoundException);
-      testComplete();
-    }));
-    await();
+    // No prefix or suffix so should be interpreted as a java class
+    assertThat(vertx.deployVerticle(className))
+      .isFailure()
+      .asInstanceOf(ClassNotFoundException.class)
+      .await();
   }
 
   @Ignore("does not seem to work in module mode but works in IDE")
   @Test
   public void testDeployAsSource() throws Exception {
     String sourceFile = "io/vertx/test/sourceverticle/SourceVerticle.java";
-    vertx.deployVerticle("java:" + sourceFile).onComplete(TestUtils.onSuccess(res -> {
-      testComplete();
-    }));
-    await();
+    vertx.deployVerticle("java:" + sourceFile).await();
   }
 
   @Test
   public void testSimpleChildDeployment() {
-    waitFor(3);
+    AtomicReference<Future<String>> childDeployment = new AtomicReference<>();
     Consumer<Promise<Void>> start = f -> {
       Context parentContext = Vertx.currentContext();
       Verticle child1 = new MyAsyncVerticle(f2 -> {
         Context childContext = Vertx.currentContext();
         Assert.assertNotSame(parentContext, childContext);
         f2.complete();
-        complete();
       }, Promise::complete);
-      vertx.deployVerticle(child1).onComplete(TestUtils.onSuccess(id -> complete()));
+      childDeployment.set(vertx.deployVerticle(child1));
       f.complete();
     };
     Verticle verticle = new MyAsyncVerticle(start, Promise::complete);
-    vertx.deployVerticle(verticle).onComplete(TestUtils.onSuccess(id -> complete()));
-    await();
+    vertx.deployVerticle(verticle).await();
+    childDeployment.get().await();
   }
 
   @Test
@@ -624,7 +574,6 @@ public class DeploymentTest extends VertxTestBase {
     AtomicBoolean parentStopCalled = new AtomicBoolean();
     AtomicReference<String> parentDepID = new AtomicReference<>();
     AtomicReference<String> childDepID = new AtomicReference<>();
-    CountDownLatch deployLatch = new CountDownLatch(1);
     Verticle verticle = new MyAsyncVerticle(f -> {
       Verticle child1 = new MyAsyncVerticle(f2 -> f2.complete(null), f2 -> {
         // Child stop is called
@@ -633,10 +582,10 @@ public class DeploymentTest extends VertxTestBase {
         childStopCalled.set(true);
         f2.complete(null);
       });
-      vertx.deployVerticle(child1).onComplete(TestUtils.onSuccess(id -> {
-        childDepID.set(id);
-        f.complete(null);
-      }));
+      vertx.deployVerticle(child1)
+        .peek(childDepID::set)
+        .<Void>mapEmpty()
+        .onComplete(f);
     }, f2 -> {
       // Parent stop is called
       Assert.assertFalse(parentStopCalled.get());
@@ -644,57 +593,52 @@ public class DeploymentTest extends VertxTestBase {
       Assert.assertTrue(vertx.deploymentIDs().contains(parentDepID.get()));
       Assert.assertFalse(vertx.deploymentIDs().contains(childDepID.get()));
       parentStopCalled.set(true);
-      testComplete();
       f2.complete(null);
     });
-    vertx.deployVerticle(verticle).onComplete(TestUtils.onSuccess(id -> {
-      parentDepID.set(id);
-      deployLatch.countDown();
-    }));
-    Assert.assertTrue(deployLatch.await(10, TimeUnit.SECONDS));
+    parentDepID.set(vertx.deployVerticle(verticle).await());
     Assert.assertTrue(vertx.deploymentIDs().contains(parentDepID.get()));
     Assert.assertTrue(vertx.deploymentIDs().contains(childDepID.get()));
 
     // Now they're deployed, undeploy them
-    vertx.undeploy(parentDepID.get()).onComplete(TestUtils.onSuccess(v -> {}));
-    await();
+    vertx.undeploy(parentDepID.get()).await();
+    Assert.assertTrue(parentStopCalled.get());
   }
 
   @Test
   public void testSimpleChildUndeploymentOnParentAsyncFailure() throws Exception {
     AtomicInteger childDeployed = new AtomicInteger();
     AtomicInteger childUndeployed = new AtomicInteger();
-    vertx.deployVerticle(new AbstractVerticle() {
-        @Override
-        public void start(Promise<Void> startPromise) throws Exception {
-          vertx.deployVerticle(new AbstractVerticle() {
-            @Override
-            public void start() throws Exception {
-              childDeployed.incrementAndGet();
-            }
+    Future<String> fut = vertx.deployVerticle(new AbstractVerticle() {
+      @Override
+      public void start(Promise<Void> startPromise) throws Exception {
+        vertx.deployVerticle(new AbstractVerticle() {
+          @Override
+          public void start() throws Exception {
+            childDeployed.incrementAndGet();
+          }
 
-            @Override
-            public void stop() throws Exception {
-              childUndeployed.incrementAndGet();
-            }
-          }).onComplete(TestUtils.onSuccess(child -> {
-            startPromise.fail("Undeployed");
-          }));
-        }
-      })
-      .onComplete(TestUtils.onFailure(expected -> {
-        Assert.assertEquals(1, childDeployed.get());
-        Assert.assertEquals(1, childUndeployed.get());
-        testComplete();
-      }));
-    await();
+          @Override
+          public void stop() throws Exception {
+            childUndeployed.incrementAndGet();
+          }
+        })
+          .compose(child -> Future.<Void>failedFuture("Undeployed"))
+          .onComplete(startPromise);
+      }
+    });
+    Throwable err = assertThat(fut)
+      .isFailure()
+      .await();
+    Assert.assertEquals("Undeployed", err.getMessage());
+    Assert.assertEquals(1, childDeployed.get());
+    Assert.assertEquals(1, childUndeployed.get());
   }
 
   @Test
   public void testSimpleChildUndeploymentOnParentSyncFailure() throws Exception {
     AtomicInteger childDeployed = new AtomicInteger();
     AtomicInteger childUndeployed = new AtomicInteger();
-    vertx.deployVerticle(new AbstractVerticle() {
+    Future<String> fut = vertx.deployVerticle(new AbstractVerticle() {
       @Override
       public void start(Promise<Void> startPromise) throws Exception {
         CountDownLatch latch = new CountDownLatch(1);
@@ -712,18 +656,19 @@ public class DeploymentTest extends VertxTestBase {
         TestUtils.awaitLatch(latch);
         throw new RuntimeException();
       }
-    }).onComplete(TestUtils.onFailure(expected -> {
-      waitUntil(() -> childDeployed.get() == 1);
-      waitUntil(() -> childUndeployed.get() == 1);
-      testComplete();
-    }));
-    await();
+    });
+    assertThat(fut)
+      .isFailure()
+      .asInstanceOf(RuntimeException.class)
+      .await();
+    TestUtils.waitUntil(() -> childDeployed.get() == 1);
+    TestUtils.waitUntil(() -> childUndeployed.get() == 1);
   }
 
   @Test
-  public void testSimpleChildUndeploymentDeployedAfterParentFailure() throws Exception {
+  public void testSimpleChildUndeploymentDeployedAfterParentFailure(Checkpoint checkpoint) throws Exception {
     AtomicInteger parentFailed = new AtomicInteger();
-    vertx.deployVerticle(new AbstractVerticle() {
+    assertThat(vertx.deployVerticle(new AbstractVerticle() {
       @Override
       public void start(Promise<Void> startPromise) throws Exception {
         vertx.deployVerticle(new AbstractVerticle() {
@@ -735,34 +680,33 @@ public class DeploymentTest extends VertxTestBase {
           }
           @Override
           public void stop() throws Exception {
-            waitUntil(() -> parentFailed.get() == 1);
-            testComplete();
+            TestUtils.waitUntil(() -> parentFailed.get() == 1);
+            checkpoint.succeed();
           }
         });
         parentFailed.incrementAndGet();
         throw new RuntimeException();
       }
-    });
-    await();
+    }))
+      .isFailure()
+      .asInstanceOf(RuntimeException.class)
+      .await();
   }
 
   @Test
   public void testAsyncDeployCalledSynchronously() throws Exception {
     MyAsyncVerticle verticle = new MyAsyncVerticle(f -> f.complete(null), f -> f.complete(null));
-    vertx.deployVerticle(verticle).onComplete(TestUtils.onSuccess(id -> {
-      testComplete();
-    }));
-    await();
+    vertx.deployVerticle(verticle).await();
   }
 
   @Test
   public void testAsyncDeployFailureCalledSynchronously() throws Exception {
     MyAsyncVerticle verticle = new MyAsyncVerticle(f -> f.fail(new Exception("foobar")), null);
-    vertx.deployVerticle(verticle).onComplete(TestUtils.onFailure(err -> {
-      Assert.assertEquals("foobar", err.getMessage());
-      testComplete();
-    }));
-    await();
+    Exception err = assertThat(vertx.deployVerticle(verticle))
+      .isFailure()
+      .asInstanceOf(Exception.class)
+      .await();
+    Assert.assertEquals("foobar", err.getMessage());
   }
 
   @Test
@@ -774,15 +718,13 @@ public class DeploymentTest extends VertxTestBase {
         f.complete(null);
       });
     }, f -> f.complete(null));
-    vertx.deployVerticle(verticle).onComplete(TestUtils.onSuccess(id -> {
-      long now = System.currentTimeMillis();
-      Assert.assertTrue(now - start >= delay);
-      Assert.assertTrue(vertx.deploymentIDs().contains(id));
-      testComplete();
-    }));
+    Future<String> fut = vertx.deployVerticle(verticle);
     Thread.sleep(delay / 2);
     Assert.assertTrue(vertx.deploymentIDs().isEmpty());
-    await();
+    String id = fut.await();
+    long now = System.currentTimeMillis();
+    Assert.assertTrue(now - start >= delay);
+    Assert.assertTrue(vertx.deploymentIDs().contains(id));
   }
 
   @Test
@@ -790,73 +732,65 @@ public class DeploymentTest extends VertxTestBase {
     long start = System.currentTimeMillis();
     long delay = 1000;
     MyAsyncVerticle verticle = new MyAsyncVerticle(f -> vertx.setTimer(delay, id -> f.fail(new Exception("foobar"))), null);
-    vertx.deployVerticle(verticle).onComplete(TestUtils.onFailure(err -> {
-      Assert.assertEquals("foobar", err.getMessage());
-      long now = System.currentTimeMillis();
-      Assert.assertTrue(now - start >= delay);
-      Assert.assertTrue(vertx.deploymentIDs().isEmpty());
-      testComplete();
-    }));
-    await();
+    Exception err = assertThat(vertx.deployVerticle(verticle))
+      .isFailure()
+      .asInstanceOf(Exception.class)
+      .await();
+    Assert.assertEquals("foobar", err.getMessage());
+    long now = System.currentTimeMillis();
+    Assert.assertTrue(now - start >= delay);
+    Assert.assertTrue(vertx.deploymentIDs().isEmpty());
   }
 
 
   @Test
   public void testAsyncUndeployCalledSynchronously() throws Exception {
     MyAsyncVerticle verticle = new MyAsyncVerticle(f -> f.complete(null), f ->  f.complete(null));
-    vertx.deployVerticle(verticle).onComplete(TestUtils.onSuccess(id -> {
-      vertx.undeploy(id).onComplete(TestUtils.onSuccess(v -> {
-        Assert.assertFalse(vertx.deploymentIDs().contains(id));
-        testComplete();
-      }));
-    }));
-    await();
+    String id = vertx.deployVerticle(verticle).await();
+    vertx.undeploy(id).await();
+    Assert.assertFalse(vertx.deploymentIDs().contains(id));
   }
 
   @Test
   public void testAsyncUndeployFailureCalledSynchronously() throws Exception {
     MyAsyncVerticle verticle = new MyAsyncVerticle(f -> f.complete(null), f -> f.fail(new Exception("foobar")));
-    vertx.deployVerticle(verticle).onComplete(TestUtils.onSuccess(id -> {
-      vertx.undeploy(id).onComplete(TestUtils.onFailure(err -> {
-        Assert.assertEquals("foobar", err.getMessage());
-        Assert.assertFalse(vertx.deploymentIDs().contains(id));
-        testComplete();
-      }));
-    }));
-    await();
+    String id = vertx.deployVerticle(verticle).await();
+    Exception err = assertThat(vertx.undeploy(id))
+      .isFailure()
+      .asInstanceOf(Exception.class)
+      .await();
+    Assert.assertEquals("foobar", err.getMessage());
+    Assert.assertFalse(vertx.deploymentIDs().contains(id));
   }
 
   @Test
   public void testAsyncUndeploy() throws Exception {
     long delay = 1000;
     MyAsyncVerticle verticle = new MyAsyncVerticle(f-> f.complete(null), f -> vertx.setTimer(delay, id -> f.complete(null)));
-    vertx.deployVerticle(verticle).onComplete(TestUtils.onSuccess(id -> {
-      long start = System.currentTimeMillis();
-      vertx.undeploy(id).onComplete(TestUtils.onSuccess(v -> {
-        long now = System.currentTimeMillis();
-        Assert.assertTrue(now - start >= delay);
-        Assert.assertFalse(vertx.deploymentIDs().contains(id));
-        testComplete();
-      }));
-      vertx.setTimer(delay / 2, timerID -> Assert.assertFalse(vertx.deploymentIDs().isEmpty()));
-    }));
-    await();
+    String id = vertx.deployVerticle(verticle).await();
+    long start = System.currentTimeMillis();
+    Future<Void> fut = vertx.undeploy(id);
+    Thread.sleep(delay / 2);
+    Assert.assertFalse(vertx.deploymentIDs().isEmpty());
+    fut.await();
+    long now = System.currentTimeMillis();
+    Assert.assertTrue(now - start >= delay);
+    Assert.assertFalse(vertx.deploymentIDs().contains(id));
   }
 
   @Test
   public void testAsyncUndeployFailure() throws Exception {
     long delay = 1000;
     MyAsyncVerticle verticle = new MyAsyncVerticle(f-> f.complete(null), f -> vertx.setTimer(delay, id -> f.fail(new Exception("foobar"))));
-    vertx.deployVerticle(verticle).onComplete(TestUtils.onSuccess(id -> {
-      long start = System.currentTimeMillis();
-      vertx.undeploy(id).onComplete(TestUtils.onFailure(err -> {
-        long now = System.currentTimeMillis();
-        Assert.assertTrue(now - start >= delay);
-        Assert.assertFalse(vertx.deploymentIDs().contains(id));
-        testComplete();
-      }));
-    }));
-    await();
+    String id = vertx.deployVerticle(verticle).await();
+    long start = System.currentTimeMillis();
+    assertThat(vertx.undeploy(id))
+      .isFailure()
+      .asInstanceOf(Exception.class)
+      .await();
+    long now = System.currentTimeMillis();
+    Assert.assertTrue(now - start >= delay);
+    Assert.assertFalse(vertx.deploymentIDs().contains(id));
   }
 
   @Test
@@ -872,15 +806,8 @@ public class DeploymentTest extends VertxTestBase {
         throw expected;
       }
     };
-    Context ctx = vertx.getOrCreateContext();
-    ctx.runOnContext(v1 -> {
-      vertx.deployVerticle(verticle).onComplete(TestUtils.onSuccess(id -> {
-        vertx.undeploy(id).onComplete(TestUtils.onSuccess(v2 -> {
-          complete();
-        }));
-      }));
-    });
-    await();
+    String id = vertx.deployVerticle(verticle).await();
+    vertx.undeploy(id).await();
     Assert.assertSame(expected, logged.get());
   }
 
@@ -900,21 +827,16 @@ public class DeploymentTest extends VertxTestBase {
           }
         };
 
-        vertx.deployVerticle(child).onComplete(TestUtils.onSuccess(depID -> {
-          startPromise.complete();
-        }));
+        vertx.deployVerticle(child)
+          .<Void>mapEmpty()
+          .onComplete(startPromise);
 
       }
     };
 
-    vertx.deployVerticle(parent).onComplete(TestUtils.onSuccess(depID -> {
-      vertx.setTimer(10, tid -> vertx.undeploy(depID).onComplete(TestUtils.onSuccess(v -> {
-        testComplete();
-      })));
-    }));
-
-
-    await();
+    String depID = vertx.deployVerticle(parent).await();
+    vertx.timer(10).await();
+    vertx.undeploy(depID).await();
   }
 
   @Test
@@ -934,30 +856,22 @@ public class DeploymentTest extends VertxTestBase {
       ctx.addCloseHook(myCloseable2);
       f.complete(null);
     }, f -> f.complete(null));
-    vertx.deployVerticle(verticle).onComplete(TestUtils.onSuccess(id -> {
-      Assert.assertEquals(0, closedCount.get());
-      // Now undeploy
-      vertx.undeploy(id).onComplete(TestUtils.onSuccess(v -> {
-        Assert.assertEquals(2, closedCount.get());
-        testComplete();
-      }));
-    }));
-    await();
+    String id = vertx.deployVerticle(verticle).await();
+    Assert.assertEquals(0, closedCount.get());
+    // Now undeploy
+    vertx.undeploy(id).await();
+    Assert.assertEquals(2, closedCount.get());
   }
 
   @Test
   public void testDeployWhenClosedShouldFail() throws Exception {
-    CountDownLatch closed = new CountDownLatch(1);
-    vertx.close().onComplete(TestUtils.onSuccess(v -> {
-      closed.countDown();
-    }));
-    TestUtils.awaitLatch(closed);
-    vertx.deployVerticle(new AbstractVerticle() {
-    }).onComplete(TestUtils.onFailure(err -> {
-      Assert.assertEquals("Vert.x closed", err.getMessage());
-      testComplete();
-    }));
-    await();
+    vertx.close().await();
+    Exception err = assertThat(vertx.deployVerticle(new AbstractVerticle() {
+    }))
+      .isFailure()
+      .asInstanceOf(Exception.class)
+      .await();
+    Assert.assertEquals("Vert.x closed", err.getMessage());
   }
 
 /*
@@ -1003,19 +917,16 @@ public class DeploymentTest extends VertxTestBase {
   public void testUndeployAll() throws Exception {
     int numVerticles = 10;
     List<MyVerticle> verticles = new ArrayList<>();
-    CountDownLatch latch = new CountDownLatch(numVerticles);
+    List<Future<String>> deployments = new ArrayList<>();
     for (int i = 0; i < numVerticles; i++) {
       MyVerticle verticle = new MyVerticle();
       verticles.add(verticle);
-      vertx.deployVerticle("java:" + ParentVerticle.class.getName()).onComplete(TestUtils.onSuccess(res -> {
-        latch.countDown();
-      }));
+      deployments.add(vertx.deployVerticle("java:" + ParentVerticle.class.getName()));
     }
-    TestUtils.awaitLatch(latch);
+    Future.all(deployments).await();
     Assert.assertEquals(2 * numVerticles, vertx.deploymentIDs().size());
     vertx.close().await();
     Assert.assertEquals(0, vertx.deploymentIDs().size());
-    vertx = null;
   }
 
   @Test
@@ -1029,36 +940,32 @@ public class DeploymentTest extends VertxTestBase {
       }
     }
 
-    vertx.deployVerticle(new ParentVerticle()).onComplete(TestUtils.onSuccess(id ->
-      vertx.undeploy(id).onComplete(TestUtils.onFailure(u -> testComplete()))));
-    await();
+    String id = vertx.deployVerticle(new ParentVerticle()).await();
+    assertThat(vertx.undeploy(id))
+      .isFailure()
+      .await();
   }
 
   @Test
   public void testUndeployAllFailureInUndeploy() throws Exception {
     int numVerticles = 10;
     List<MyVerticle> verticles = new ArrayList<>();
-    CountDownLatch latch = new CountDownLatch(numVerticles);
+    List<Future<String>> deployments = new ArrayList<>();
     for (int i = 0; i < numVerticles; i++) {
       MyVerticle verticle = new MyVerticle(MyVerticle.NOOP, MyVerticle.THROW_EXCEPTION);
       verticles.add(verticle);
-      vertx.deployVerticle(verticle).onComplete(TestUtils.onSuccess(v -> {
-        latch.countDown();
-      }));
+      deployments.add(vertx.deployVerticle(verticle));
     }
-    TestUtils.awaitLatch(latch);
+    Future.all(deployments).await();
     vertx.close().await();
     for (MyVerticle verticle: verticles) {
       Assert.assertFalse(verticle.stopCalled);
     }
-    vertx = null;
   }
 
   @Test
   public void testUndeployAllNoDeployments() throws Exception {
-    vertx.close().onComplete(TestUtils.onSuccess(v -> testComplete()));
-    await();
-    vertx = null;
+    vertx.close().await();
   }
 
   @Test
@@ -1070,9 +977,7 @@ public class DeploymentTest extends VertxTestBase {
       }
     }
 
-    vertx.deployVerticle(new MultiInstanceVerticle())
-      .onComplete(TestUtils.onSuccess(v -> testComplete()));
-    await();
+    vertx.deployVerticle(new MultiInstanceVerticle()).await();
   }
 
   @Test
@@ -1084,9 +989,9 @@ public class DeploymentTest extends VertxTestBase {
       messageCount.incrementAndGet();
     });
     vertx.deployVerticle(TestVerticle3.class.getCanonicalName(), new DeploymentOptions().setInstances(3)).await();
-    assertWaitUntil(() -> messageCount.get() == 3);
+    TestUtils.assertWaitUntil(() -> messageCount.get() == 3);
     Assert.assertEquals(9, totalReportedInstances.get());
-    assertWaitUntil(() -> vertx.deploymentIDs().size() == 1);
+    TestUtils.assertWaitUntil(() -> vertx.deploymentIDs().size() == 1);
     DeploymentContext deployment = ((VertxInternal) vertx).deploymentManager().deployment(vertx.deploymentIDs().iterator().next());
     vertx.undeploy(deployment.id()).await();
   }
@@ -1107,17 +1012,14 @@ public class DeploymentTest extends VertxTestBase {
     Verticle verticleParent = new AbstractVerticle() {
       @Override
       public void start(Promise<Void> startPromise) {
-        vertx.deployVerticle(verticleChild).onComplete(TestUtils.onFailure(v -> {
-          startPromise.complete();
-        }));
+        assertThat(vertx.deployVerticle(verticleChild))
+          .isFailure()
+          .<Void>mapEmpty()
+          .onComplete(startPromise);
       }
     };
-    vertx.deployVerticle(verticleParent).onComplete(TestUtils.onSuccess(depID -> {
-      vertx.undeploy(depID).onComplete(TestUtils.onSuccess(v -> {
-        testComplete();
-      }));
-    }));
-    await();
+    String depID = vertx.deployVerticle(verticleParent).await();
+    vertx.undeploy(depID).await();
   }
 
   @Test
@@ -1130,29 +1032,22 @@ public class DeploymentTest extends VertxTestBase {
       return myVerticle;
     };
     DeploymentOptions options = new DeploymentOptions().setInstances(4).setConfig(config);
-    Consumer<String> check = deploymentId -> {
-      myVerticles.forEach(myVerticle -> {
-        Assert.assertEquals(deploymentId, myVerticle.deploymentID);
-        Assert.assertEquals(config, myVerticle.config);
-        Assert.assertTrue(myVerticle.startCalled);
-      });
-    };
-    vertx.deployVerticle(supplier, options).onComplete(TestUtils.onSuccess(deploymentId -> {
-      check.accept(deploymentId);
-      testComplete();
-    }));
-    await();
+    String deploymentId = vertx.deployVerticle(supplier, options).await();
+    myVerticles.forEach(myVerticle -> {
+      Assert.assertEquals(deploymentId, myVerticle.deploymentID);
+      Assert.assertEquals(config, myVerticle.config);
+      Assert.assertTrue(myVerticle.startCalled);
+    });
   }
 
   @Test
   public void testDeploySupplierNull() {
     Supplier<Verticle> supplier = () -> null;
     DeploymentOptions options = new DeploymentOptions();
-    vertx.deployVerticle(supplier, options).onComplete(TestUtils.onFailure(t -> {
-      Assert.assertEquals(Collections.emptySet(), vertx.deploymentIDs());
-      testComplete();
-    }));
-    await();
+    assertThat(vertx.deployVerticle(supplier, options))
+      .isFailure()
+      .await();
+    Assert.assertEquals(Collections.emptySet(), vertx.deploymentIDs());
   }
 
   @Test
@@ -1160,12 +1055,11 @@ public class DeploymentTest extends VertxTestBase {
     MyVerticle myVerticle = new MyVerticle();
     Supplier<Verticle> supplier = () -> myVerticle;
     DeploymentOptions options = new DeploymentOptions().setInstances(2);
-    vertx.deployVerticle(supplier, options).onComplete(TestUtils.onFailure(t -> {
-      Assert.assertEquals(Collections.emptySet(), vertx.deploymentIDs());
-      Assert.assertFalse(myVerticle.startCalled);
-      testComplete();
-    }));
-    await();
+    assertThat(vertx.deployVerticle(supplier, options))
+      .isFailure()
+      .await();
+    Assert.assertEquals(Collections.emptySet(), vertx.deploymentIDs());
+    Assert.assertFalse(myVerticle.startCalled);
   }
 
   @Test
@@ -1173,12 +1067,10 @@ public class DeploymentTest extends VertxTestBase {
     Supplier<Verticle> supplier = () -> {
       throw new RuntimeException("boum");
     };
-    vertx.deployVerticle(supplier, new DeploymentOptions().setInstances(1))
-      .onComplete(TestUtils.onFailure(t -> {
-        Assert.assertEquals(Collections.emptySet(), vertx.deploymentIDs());
-        testComplete();
-      }));
-    await();
+    assertThat(vertx.deployVerticle(supplier, new DeploymentOptions().setInstances(1)))
+      .isFailure()
+      .await();
+    Assert.assertEquals(Collections.emptySet(), vertx.deploymentIDs());
   }
 
   @Test
@@ -1200,10 +1092,9 @@ public class DeploymentTest extends VertxTestBase {
   public void testDeployClassNoDefaultPublicConstructor() throws Exception {
     class NoDefaultPublicConstructorVerticle extends AbstractVerticle {
     }
-    vertx.deployVerticle(NoDefaultPublicConstructorVerticle.class, new DeploymentOptions()).onComplete(TestUtils.onFailure(t -> {
-      testComplete();
-    }));
-    await();
+    assertThat(vertx.deployVerticle(NoDefaultPublicConstructorVerticle.class, new DeploymentOptions()))
+      .isFailure()
+      .await();
   }
 
   @Test
@@ -1220,11 +1111,10 @@ public class DeploymentTest extends VertxTestBase {
         startPromise.fail("Fail to deploy.");
       }
     };
-    vertx.deployVerticle(v).onComplete(TestUtils.onFailure(err -> {
-      Assert.assertTrue(closeHookCalledBeforeDeployFailure.get());
-      testComplete();
-    }));
-    await();
+    assertThat(vertx.deployVerticle(v))
+      .isFailure()
+      .await();
+    Assert.assertTrue(closeHookCalledBeforeDeployFailure.get());
   }
 
   @Test
@@ -1250,9 +1140,9 @@ public class DeploymentTest extends VertxTestBase {
     DeploymentOptions options = new DeploymentOptions();
     options.setInstances(instances);
 
-    AtomicBoolean called = new AtomicBoolean(false);
+    AtomicInteger called = new AtomicInteger();
 
-    vertx.deployVerticle(() -> {
+    Future<String> fut = vertx.deployVerticle(() -> {
       Verticle v = new AbstractVerticle() {
         @Override
         public void start(final Promise<Void> startPromise) throws Exception {
@@ -1260,21 +1150,17 @@ public class DeploymentTest extends VertxTestBase {
         }
       };
       return v;
-    }, options).onComplete(TestUtils.onFailure(err -> {
-      if (!called.compareAndSet(false, true)) {
-        Assert.fail("Completion handler called more than once");
-      }
-      vertx.setTimer(30, id -> {
-        testComplete();
-      });
-
-    }));
-    await();
+    }, options).onComplete(ar -> called.incrementAndGet());
+    assertThat(fut)
+      .isFailure()
+      .await();
+    vertx.timer(30).await();
+    Assert.assertEquals("Completion handler called more than once", 1, called.get());
   }
 
   @Test
-  public void testUndeployParentDuringChildDeployment() throws Exception {
-    CountDownLatch deployLatch = new CountDownLatch(2);
+  public void testUndeployParentDuringChildDeployment(Checkpoint checkpoint) throws Exception {
+    CountDownLatch deployLatch = new CountDownLatch(1);
     CountDownLatch undeployLatch = new CountDownLatch(1);
 
     MyAsyncVerticle childVerticle = new MyAsyncVerticle(startPromise -> {
@@ -1292,22 +1178,20 @@ public class DeploymentTest extends VertxTestBase {
 
     MyAsyncVerticle verticle = new MyAsyncVerticle(startPromise -> {
       Context parentVerticleContext = Vertx.currentContext();
-      parentVerticleContext.owner().deployVerticle(childVerticle).onComplete(TestUtils.onFailure(t -> {
-        Assert.assertSame(parentVerticleContext, Vertx.currentContext());
-        testComplete();
-      }));
+      parentVerticleContext.owner()
+        .deployVerticle(childVerticle)
+        .onComplete(ar -> {
+          Assert.assertTrue(ar.failed());
+          Assert.assertSame(parentVerticleContext, Vertx.currentContext());
+          checkpoint.succeed();
+        });
       startPromise.complete();
     }, stopPromise -> {
       undeployLatch.countDown();
     });
-    AtomicReference<String> deploymentID = new AtomicReference<>();
-    vertx.deployVerticle(verticle).onComplete(TestUtils.onSuccess(id -> {
-      deploymentID.set(id);
-      deployLatch.countDown();
-    }));
+    String deploymentID = vertx.deployVerticle(verticle).await();
     TestUtils.awaitLatch(deployLatch);
-    vertx.undeploy(deploymentID.get());
-    await();
+    vertx.undeploy(deploymentID);
   }
 
   @Test
@@ -1348,21 +1232,19 @@ public class DeploymentTest extends VertxTestBase {
         }
       };
     }, new DeploymentOptions().setInstances(numberOfInstances));
-    fut.onComplete(TestUtils.onFailure(expected -> {
-      for (int j = 0;j < numberOfInstances;j++) {
-        if (instanceToFail != j) {
-          Assert.assertTrue(stopped.containsKey(j));
-        }
-        Assert.assertTrue(closeHooks.contains(j));
+    assertThat(fut)
+      .isFailure()
+      .await();
+    for (int j = 0;j < numberOfInstances;j++) {
+      if (instanceToFail != j) {
+        Assert.assertTrue(stopped.containsKey(j));
       }
-      testComplete();
-    }));
-    await();
+      Assert.assertTrue(closeHooks.contains(j));
+    }
   }
 
   @Test
-  public void testCloseDeploymentInProgress() {
-    Vertx vertx = vertx();
+  public void testCloseDeploymentInProgress(Vertx vertx) {
     AtomicReference<Completable<Void>> completionRef = new AtomicReference<>();
     AtomicBoolean deploying = new AtomicBoolean();
     Future<String> deployment = vertx.deployVerticle(new AbstractVerticle() {
@@ -1376,9 +1258,9 @@ public class DeploymentTest extends VertxTestBase {
         Assert.fail();
       }
     });
-    waitUntil(deploying::get);
+    TestUtils.waitUntil(deploying::get);
     Future<Void> fut = vertx.close();
-    waitUntil(() -> completionRef.get() != null);
+    TestUtils.waitUntil(() -> completionRef.get() != null);
     Assert.assertFalse(fut.isComplete());
     completionRef.get().succeed();
     fut.await();
@@ -1392,6 +1274,7 @@ public class DeploymentTest extends VertxTestBase {
     Files.write(tmp.toPath(), "hello".getBytes());
     URL url = tmp.toURI().toURL();
     AtomicBoolean used = new AtomicBoolean();
+    AtomicReference<Future<FileProps>> props = new AtomicReference<>();
     ClassLoader cl = new ClassLoader(Thread.currentThread().getContextClassLoader()) {
       @Override
       public URL getResource(String name) {
@@ -1407,22 +1290,17 @@ public class DeploymentTest extends VertxTestBase {
       public void start() {
         Assert.assertSame(cl, Thread.currentThread().getContextClassLoader());
         Assert.assertSame(cl, ((ContextInternal)context).classLoader());
-        vertx.fileSystem().props("foo.txt").onComplete(TestUtils.onSuccess(props -> {
-          Assert.assertEquals(5, props.size());
-          Assert.assertTrue(used.get());
-          testComplete();
-        }));
+        props.set(vertx.fileSystem().props("foo.txt"));
       }
-    }, new DeploymentOptions().setClassLoader(cl)).onComplete(TestUtils.onSuccess(id -> {
-    }));
-    await();
+    }, new DeploymentOptions().setClassLoader(cl)).await();
+    FileProps fileProps = props.get().await();
+    Assert.assertEquals(5, fileProps.size());
+    Assert.assertTrue(used.get());
   }
 
-  private void assertDeployment(int instances, MyVerticle verticle, JsonObject config, AsyncResult<String> ar) {
-    Assert.assertTrue(ar.succeeded());
+  private void assertDeployment(int instances, MyVerticle verticle, JsonObject config, String deploymentID) {
     Assert.assertEquals(vertx, verticle.getVertx());
-    String deploymentID = ar.result();
-    Assert.assertNotNull(ar.result());
+    Assert.assertNotNull(deploymentID);
     Assert.assertEquals(deploymentID, verticle.deploymentID);
     if (config == null) {
       Assert.assertEquals(0, verticle.config.size());
@@ -1546,7 +1424,7 @@ public class DeploymentTest extends VertxTestBase {
     }
 
     // Deploy first verticle
-    vertx.deployVerticle(new HttpServer()).toCompletionStage().toCompletableFuture().join();
+    vertx.deployVerticle(new HttpServer()).await();
 
     // Deploy and undeploy other verticles
     List<WeakReference<HttpServer>> verticles = new ArrayList<>();
@@ -1555,7 +1433,7 @@ public class DeploymentTest extends VertxTestBase {
       verticles.add(new WeakReference<>(verticle));
       vertx.deployVerticle(verticle)
         .compose(id -> vertx.undeploy(id))
-        .toCompletionStage().toCompletableFuture().join();
+        .await();
     }
 
     VertxTest.runGC();
@@ -1597,14 +1475,13 @@ public class DeploymentTest extends VertxTestBase {
 
   @Test
   public void testVirtualThreadsNotAvailable() {
-    Assume.assumeFalse(VirtualThreadSupport.VIRTUAL_THREAD_AVAILABLE);
-    vertx.deployVerticle(new AbstractVerticle() {
+    Assume.assumeFalse(JdkDependent.VIRTUAL_THREAD_AVAILABLE);
+    assertThat(vertx.deployVerticle(new AbstractVerticle() {
       @Override
       public void start() {
       }
-    }, new DeploymentOptions().setThreadingModel(ThreadingModel.VIRTUAL_THREAD)).onComplete(TestUtils.onFailure(err -> {
-      testComplete();
-    }));
-    await();
+    }, new DeploymentOptions().setThreadingModel(ThreadingModel.VIRTUAL_THREAD)))
+      .isFailure()
+      .await();
   }
 }

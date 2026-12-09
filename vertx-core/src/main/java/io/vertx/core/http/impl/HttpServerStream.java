@@ -11,15 +11,17 @@
 package io.vertx.core.http.impl;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
 import io.netty.handler.stream.ChunkedInput;
 import io.vertx.core.Future;
 import io.vertx.core.Handler;
 import io.vertx.core.MultiMap;
 import io.vertx.core.Promise;
-import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpFrame;
 import io.vertx.core.http.HttpMethod;
 import io.vertx.core.http.StreamPriority;
+import io.vertx.core.internal.buffer.BufferInternal;
+import io.vertx.core.internal.streams.WriteResult;
 import io.vertx.core.net.HostAndPort;
 
 /**
@@ -27,14 +29,22 @@ import io.vertx.core.net.HostAndPort;
  */
 public interface HttpServerStream extends HttpStream {
 
-  void routed(String route);
-  long bytesWritten();
-  long bytesRead();
+  HttpServerStream routed(String route);
 
   HttpServerConnection connection();
 
-  Future<Void> writeHead(HttpResponseHead head, Buffer chunk, boolean end);
-  Future<Void> writeHeaders(MultiMap headers, boolean end);
+  /**
+   * Set the head of the stream, it is written by the next content operation: alone for an empty write, with the
+   * end of the stream for a bodyless end.
+   */
+  HttpServerStream head(HttpResponseHead head);
+
+  /**
+   * Write the head alone, as {@link #head} followed by an empty write.
+   */
+  default WriteResult writeHead(HttpResponseHead head) {
+    return head(head).write(BufferInternal.buffer(Unpooled.EMPTY_BUFFER));
+  }
 
   Future<HttpServerStream> sendPush(HostAndPort authority, HttpMethod method, MultiMap headers, String path, StreamPriority priority);
 
@@ -42,15 +52,12 @@ public interface HttpServerStream extends HttpStream {
   HttpServerStream resetHandler(Handler<Long> handler);
   HttpServerStream exceptionHandler(Handler<Throwable> handler);
   HttpServerStream customFrameHandler(Handler<HttpFrame> handler);
-  HttpServerStream dataHandler(Handler<Buffer> handler);
   HttpServerStream trailersHandler(Handler<MultiMap> handler);
   HttpServerStream priorityChangeHandler(Handler<StreamPriority> handler);
   HttpServerStream closeHandler(Handler<Void> handler);
   HttpServerStream drainHandler(Handler<Void> handler);
 
   HttpServerStream setWriteQueueMaxSize(int maxSize);
-  HttpServerStream pause();
-  HttpServerStream fetch(long amount);
 
   void sendFile(ChunkedInput<ByteBuf> file, Promise<Void> promise);
 

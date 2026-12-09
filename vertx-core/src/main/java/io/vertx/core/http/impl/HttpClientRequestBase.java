@@ -11,6 +11,7 @@
 
 package io.vertx.core.http.impl;
 
+import io.netty.buffer.ByteBuf;
 import io.netty.handler.codec.http2.Http2Error;
 import io.vertx.core.Future;
 import io.vertx.core.Handler;
@@ -19,6 +20,8 @@ import io.vertx.core.http.*;
 import io.vertx.core.internal.ContextInternal;
 import io.vertx.core.impl.NoStackTraceTimeoutException;
 import io.vertx.core.internal.PromiseInternal;
+import io.vertx.core.internal.http.ContentDecoder;
+import io.vertx.core.internal.http.FlowController;
 import io.vertx.core.internal.http.HttpClientRequestInternal;
 import io.vertx.core.net.HostAndPort;
 
@@ -44,24 +47,41 @@ public abstract class HttpClientRequestBase implements HttpClientRequestInternal
   private long currentTimeoutMs;
   private long lastDataReceived;
   protected Throwable reset;
+  private final boolean validateUri;
 
-  HttpClientRequestBase(HttpConnection connection, HttpClientStream stream, PromiseInternal<HttpClientResponse> responsePromise, HttpMethod method, String uri) {
+  HttpClientRequestBase(HostAndPort authority, HttpConnection connection, HttpClientStream stream, PromiseInternal<HttpClientResponse> responsePromise, HttpMethod method, String uri, boolean validateUri) {
+    this.validateUri = validateUri;
     this.connection = connection;
     this.stream = stream;
     this.responsePromise = responsePromise;
     this.context = responsePromise.context();
     this.uri = uri;
     this.method = method;
-    this.authority = stream.connection().authority();
+    this.authority = authority;
     this.ssl = stream.connection().isSsl();
 
     //
     stream.pushHandler(this::handlePush);
     stream.headHandler(resp -> {
       HttpClientResponseImpl response = new HttpClientResponseImpl(this, stream.version(), stream, resp.statusCode, resp.statusMessage, resp.headers);
-      stream.dataHandler(chunk -> {
-        dataReceived();
-        response.handleChunk(chunk);
+      stream.contentDecoder(new ContentDecoder<Void>() {
+        @Override
+        public void init(FlowController flowController) {
+          response.init(flowController);
+        }
+        @Override
+        public void handle(ByteBuf chunk) {
+          dataReceived();
+          response.handle(chunk);
+        }
+        @Override
+        public Void handleEnd() {
+          return response.handleEnd();
+        }
+        @Override
+        public void handleClose(Throwable cause) {
+          response.handleClose(cause);
+        }
       });
       stream.trailersHandler(response::handleTrailers);
       stream.priorityChangeHandler(response::handlePriorityChange);
@@ -70,7 +90,7 @@ public abstract class HttpClientRequestBase implements HttpClientRequestInternal
     });
   }
 
-  protected HostAndPort authority() {
+  public HostAndPort authority() {
     return authority;
   }
 
@@ -82,11 +102,6 @@ public abstract class HttpClientRequestBase implements HttpClientRequestInternal
   @Override
   public Object metric() {
     return stream.metric();
-  }
-
-  @Override
-  public String absoluteURI() {
-    return (ssl ? "https://" : "http://") + authority() + uri;
   }
 
   public String query() {
@@ -115,6 +130,9 @@ public abstract class HttpClientRequestBase implements HttpClientRequestInternal
   @Override
   public synchronized HttpClientRequest setURI(String uri) {
     Objects.requireNonNull(uri);
+    if (validateUri) {
+      HttpUtils.validateRequestURI(uri);
+    }
     this.uri = uri;
     // invalidate cached values
     this.path = null;
@@ -171,7 +189,12 @@ public abstract class HttpClientRequestBase implements HttpClientRequestInternal
   }
 
   void handlePush(HttpClientPush push) {
-    HttpClientRequestPushPromise pushReq = new HttpClientRequestPushPromise(connection, push.stream(), push.method(), push.uri(), push.headers());
+    HttpClientRequestPushPromise pushReq = new HttpClientRequestPushPromise(connection,
+      push.stream(),
+      push.authority(),
+      push.method(),
+      push.uri(),
+      push.headers());
     if (pushHandler != null) {
       pushHandler.handle(pushReq);
     } else {

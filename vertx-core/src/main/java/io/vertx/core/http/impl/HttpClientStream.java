@@ -11,11 +11,12 @@
 
 package io.vertx.core.http.impl;
 
-import io.vertx.core.Future;
+import io.netty.buffer.Unpooled;
 import io.vertx.core.Handler;
 import io.vertx.core.MultiMap;
-import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.*;
+import io.vertx.core.internal.buffer.BufferInternal;
+import io.vertx.core.internal.streams.WriteResult;
 
 /**
  * @author <a href="mailto:julien@julienviet.com">Julien Viet</a>
@@ -26,7 +27,18 @@ public interface HttpClientStream extends HttpStream {
 
   HttpClientConnection connection();
 
-  Future<Void> writeHead(HttpRequestHead request, boolean chunked, Buffer buf, boolean end, StreamPriority priority, boolean connect);
+  /**
+   * Set the head of the stream, it is written by the next content operation: alone for an empty write, with the
+   * end of the stream for a bodyless end.
+   */
+  HttpClientStream head(HttpRequestHead request);
+
+  /**
+   * Write the head alone, as {@link #head} followed by an empty write.
+   */
+  default WriteResult writeHead(HttpRequestHead request) {
+    return head(request).write(BufferInternal.buffer(Unpooled.EMPTY_BUFFER));
+  }
 
   HttpClientStream headHandler(Handler<HttpResponseHead> handler);
   HttpClientStream resetHandler(Handler<Long> handler);
@@ -35,15 +47,12 @@ public interface HttpClientStream extends HttpStream {
   HttpClientStream earlyHintsHandler(Handler<MultiMap> handler);
   HttpClientStream pushHandler(Handler<HttpClientPush> handler);
   HttpClientStream customFrameHandler(Handler<HttpFrame> handler);
-  HttpClientStream dataHandler(Handler<Buffer> handler);
   HttpClientStream trailersHandler(Handler<MultiMap> handler);
   HttpClientStream priorityChangeHandler(Handler<StreamPriority> handler);
   HttpClientStream closeHandler(Handler<Void> handler);
   HttpClientStream drainHandler(Handler<Void> handler);
 
   HttpClientStream setWriteQueueMaxSize(int maxSize);
-  HttpClientStream pause();
-  HttpClientStream fetch(long amount);
 
   HttpClientStream updatePriority(StreamPriority streamPriority);
 

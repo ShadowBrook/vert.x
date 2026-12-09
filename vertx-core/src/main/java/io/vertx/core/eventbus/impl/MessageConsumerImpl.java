@@ -19,6 +19,7 @@ import io.vertx.core.internal.concurrent.InboundMessageQueue;
 import io.vertx.core.internal.logging.Logger;
 import io.vertx.core.internal.logging.LoggerFactory;
 import io.vertx.core.streams.ReadStream;
+import io.vertx.core.tracing.TracingPolicy;
 
 import java.util.function.Function;
 
@@ -32,14 +33,15 @@ public class MessageConsumerImpl<T> extends HandlerRegistration<T> implements Me
   private Function<Message<T>, Future<?>> processor;
   private Handler<Void> endHandler;
   private Handler<Message<T>> discardHandler;
+  private Handler<Throwable> exceptionHandler;
   private final int maxBufferedMessages;
   private final InboundMessageQueue<Message<T>> pending;
   private Promise<Void> result;
   private boolean registered;
   private boolean full;
 
-  MessageConsumerImpl(ContextInternal context, EventBusImpl eventBus, String address, boolean localOnly, int maxBufferedMessages) {
-    super(context, eventBus, address, false);
+  MessageConsumerImpl(ContextInternal context, EventBusImpl eventBus, String address, boolean localOnly, int maxBufferedMessages, TracingPolicy tracingPolicy) {
+    super(context, eventBus, address, false, tracingPolicy);
     this.localOnly = localOnly;
     this.result = context.promise();
     this.maxBufferedMessages = maxBufferedMessages;
@@ -66,7 +68,7 @@ public class MessageConsumerImpl<T> extends HandlerRegistration<T> implements Me
       }
 
       @Override
-      protected void handleDispose(Message<T> msg) {
+      protected void handleRelease(Message<T> msg) {
         handleDiscard(msg, false);
       }
     };
@@ -115,7 +117,7 @@ public class MessageConsumerImpl<T> extends HandlerRegistration<T> implements Me
     if (full) {
       handleDiscard(message, true);
     } else {
-      pending.write(message);
+      pending.add(message);
     }
   }
 
@@ -134,8 +136,25 @@ public class MessageConsumerImpl<T> extends HandlerRegistration<T> implements Me
         }
       } catch (Exception e) {
         completion.fail(e);
+        handleException(e, context);
       }
     });
+  }
+
+  /*
+   * A thrown exception only fails the completion, which the tracer observes: hand it to the exception handler
+   * on the message's context, where the handler ran, or report it to the context when none is set.
+   */
+  private void handleException(Throwable cause, ContextInternal messageContext) {
+    Handler<Throwable> handler;
+    synchronized (this) {
+      handler = exceptionHandler;
+    }
+    if (handler != null) {
+      messageContext.dispatch(cause, handler);
+    } else {
+      messageContext.reportException(cause);
+    }
   }
 
   /*
@@ -233,6 +252,7 @@ public class MessageConsumerImpl<T> extends HandlerRegistration<T> implements Me
 
   @Override
   public synchronized MessageConsumer<T> exceptionHandler(Handler<Throwable> handler) {
+    this.exceptionHandler = handler;
     return this;
   }
 }

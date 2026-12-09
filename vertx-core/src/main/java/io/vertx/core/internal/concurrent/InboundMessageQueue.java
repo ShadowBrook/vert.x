@@ -14,6 +14,8 @@ import io.vertx.core.impl.EventLoopExecutor;
 import io.vertx.core.internal.EventExecutor;
 import io.vertx.core.streams.impl.MessagePassingQueue;
 
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.function.Predicate;
@@ -31,11 +33,13 @@ public class InboundMessageQueue<M> implements Predicate<M>, Runnable {
 
   // Accessed by produced thread
   private boolean producerClosed;
+  private boolean paused;
 
   // Accessed by consumer thread
   private boolean draining;
   private boolean needsDrain;
   private boolean consumerClosed;
+  private Deque<M> tail;
 
   // Any thread
   private volatile long demand = Long.MAX_VALUE;
@@ -50,12 +54,14 @@ public class InboundMessageQueue<M> implements Predicate<M>, Runnable {
     this.mqp = messageQueueFactory.create(this);
     this.consumer = consumer;
     this.producer = producer;
+    this.paused = false;
   }
 
   public InboundMessageQueue(EventExecutor producer, EventExecutor consumer, MessagePassingQueue.Factory factory) {
     this.mqp = factory.create(this);
     this.consumer = consumer;
     this.producer = producer;
+    this.paused = false;
   }
 
   public InboundMessageQueue(EventExecutor producer, EventExecutor consumer, int lowWaterMark, int highWaterMark) {
@@ -75,16 +81,11 @@ public class InboundMessageQueue<M> implements Predicate<M>, Runnable {
     if (consumerClosed) {
       return false;
     } else {
-      while (true) {
-        long d = DEMAND_UPDATER.get(this);
-        if (d == 0L) {
-          return false;
-        } else if (d == Long.MAX_VALUE || DEMAND_UPDATER.compareAndSet(this, d, d - 1)) {
-          break;
-        }
+      boolean consumed = tryConsume();
+      if (consumed) {
+        handleMessage(msg);
       }
-      handleMessage(msg);
-      return true;
+      return consumed;
     }
   }
 
@@ -94,28 +95,29 @@ public class InboundMessageQueue<M> implements Predicate<M>, Runnable {
    * @param msg the message
    * @return {@code true} when a {@link #drain()} should be called.
    */
-  public final boolean add(M msg) {
+  protected final boolean add0(M msg) {
     assert producer.inThread();
     if (producerClosed) {
-      handleDispose(msg);
+      handleRelease(msg);
       return false;
     }
     int res = mqp.add(msg);
-    if ((res & MessagePassingQueue.UNWRITABLE_MASK) != 0) {
+    if ((res & MessagePassingQueue.UNWRITABLE_MASK) != 0 && !paused) {
+      paused = true;
       handlePause();
     }
     return (res & MessagePassingQueue.DRAIN_REQUIRED_MASK) != 0;
   }
 
   /**
-   * {@link #add(Object)} + {@link #drain()}.
+   * {@link #add0(Object)} + {@link #drain()}.
    *
    * @param messages the messages
    */
-  public final void write(Iterable<M> messages) {
+  public final void add(Iterable<M> messages) {
     boolean drain = false;
     for (M msg : messages) {
-      drain |= add(msg);
+      drain |= add0(msg);
     }
     if (drain) {
       drain();
@@ -123,12 +125,12 @@ public class InboundMessageQueue<M> implements Predicate<M>, Runnable {
   }
 
   /**
-   * {@link #add(Object)} + {@link #drain()}.
+   * {@link #add0(Object)} + {@link #drain()}.
    *
    * @param msg the message
    */
-  public final void write(M msg) {
-    if (add(msg)) {
+  public final void add(M msg) {
+    if (add0(msg)) {
       drain();
     }
   }
@@ -154,33 +156,75 @@ public class InboundMessageQueue<M> implements Predicate<M>, Runnable {
   @Override
   public void run() {
     assert consumer.inThread();
-    if (!draining && needsDrain) {
+    if (needsDrain) {
       drainInternal();
     }
   }
 
-  private void drainInternal() {
-    if (consumerClosed) {
-      return;
+  private void tryResume() {
+    if (paused) {
+      paused = false;
+      handleResume();
     }
+  }
+
+  private void drainInternal() {
     draining = true;
     try {
-      int res = mqp.drain();
       if (consumerClosed) {
-        releaseMessages();
+        needsDrain = drainTail();
       } else {
-        needsDrain = (res & MessagePassingQueue.DRAIN_REQUIRED_MASK) != 0;
-        if ((res & MessagePassingQueue.WRITABLE_MASK) != 0) {
-          if (producer.inThread()) {
-            handleResume();
+        int res = mqp.drain();
+        if (!consumerClosed) {
+          needsDrain = (res & MessagePassingQueue.DRAIN_REQUIRED_MASK) != 0;
+          if ((res & MessagePassingQueue.WRITABLE_MASK) != 0) {
+            if (producer.inThread()) {
+              tryResume();
+            } else {
+              producer.execute(this::tryResume);
+              return;
+            }
+          }
+        }
+        if (consumerClosed) {
+          if (releaseMessages()) {
+            needsDrain = drainTail();
           } else {
-            producer.execute(this::handleResume);
+            needsDrain = false;
           }
         }
       }
     } finally {
       draining = false;
     }
+  }
+
+  private boolean tryConsume() {
+    while (true) {
+      long d = DEMAND_UPDATER.get(this);
+      if (d == 0L) {
+        return false;
+      } else if (d == Long.MAX_VALUE || DEMAND_UPDATER.compareAndSet(this, d, d - 1)) {
+        return true;
+      }
+    }
+  }
+
+  private boolean drainTail() {
+    Deque<M> pending = tail;
+    while (pending != null) {
+      if (tryConsume()) {
+        M elt = pending.poll();
+        if (pending.isEmpty()) {
+          pending = null;
+          tail = null;
+        }
+        handleMessage(elt);
+      } else {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -215,7 +259,7 @@ public class InboundMessageQueue<M> implements Predicate<M>, Runnable {
   }
 
   /**
-   * Close the queue.
+   * Close the queue, see also {@link #closeProducer()}
    */
   public final void close() {
     if (!producer.inThread()) {
@@ -231,7 +275,8 @@ public class InboundMessageQueue<M> implements Predicate<M>, Runnable {
   }
 
   /**
-   * Close the producer side, this must be called from the producer thread
+   * Close the producer side, this must be called from the producer thread.
+   * If the producer was paused, it will be resumed via {@link #handleResume()}.
    */
   public final void closeProducer() {
     assert producer.inThread();
@@ -239,6 +284,10 @@ public class InboundMessageQueue<M> implements Predicate<M>, Runnable {
       return;
     }
     producerClosed = true;
+    if (paused) {
+      paused = false;
+      handleResume();
+    }
   }
 
   /**
@@ -251,15 +300,33 @@ public class InboundMessageQueue<M> implements Predicate<M>, Runnable {
     }
     consumerClosed = true;
     if (!draining) {
-      releaseMessages();
+      needsDrain = releaseMessages();
     }
+    handleConsumerClosed();
   }
 
-  private void releaseMessages() {
+  protected void handleConsumerClosed() {
+  }
+
+  private boolean releaseMessages() {
     List<M> messages = mqp.clear();
+    Deque<M> l = null;
     for (M elt : messages) {
-      handleDispose(elt);
+      M m = releaseMessage(elt);
+      if (m != null) {
+        if (l == null) {
+          l = new ArrayDeque<>();
+        }
+        l.add(m);
+      }
     }
+    tail = l;
+    return l != null;
+  }
+
+  protected M releaseMessage(M message) {
+    handleRelease(message);
+    return null;
   }
 
   /**
@@ -288,7 +355,6 @@ public class InboundMessageQueue<M> implements Predicate<M>, Runnable {
    *
    * @param msg the message to dispose
    */
-  // Todo : try remove this
-  protected void handleDispose(M msg) {
+  protected void handleRelease(M msg) {
   }
 }

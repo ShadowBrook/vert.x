@@ -28,8 +28,10 @@ import io.vertx.core.file.OpenOptions;
 import io.vertx.core.http.HttpClosedException;
 import io.vertx.core.http.HttpServerRequest;
 import io.vertx.core.http.StreamPriority;
+import io.vertx.core.impl.buffer.VertxByteBufAllocator;
 import io.vertx.core.internal.ContextInternal;
 import io.vertx.core.internal.VertxInternal;
+import io.vertx.core.internal.buffer.BufferInternal;
 import io.vertx.core.internal.net.RFC3986;
 import io.vertx.core.net.HostAndPort;
 import io.vertx.core.net.impl.HostAndPortImpl;
@@ -51,7 +53,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
@@ -68,10 +72,10 @@ import static io.vertx.core.http.Http2Settings.*;
  */
 public final class HttpUtils {
 
+  public static final Buffer END_OF_STREAM = BufferInternal.buffer(Unpooled.EMPTY_BUFFER);
+  public static final ByteBuf END_OF_STREAM_2 = VertxByteBufAllocator.DEFAULT.buffer();
   public static final HttpClosedException CONNECTION_CLOSED_EXCEPTION = new HttpClosedException("Connection was closed");
   public static final HttpClosedException STREAM_CLOSED_EXCEPTION = new HttpClosedException("Stream was closed");
-  public static final int SC_SWITCHING_PROTOCOLS = 101;
-  public static final int SC_BAD_GATEWAY = 502;
 
   public static final TagExtractor<HttpServerRequest> SERVER_REQUEST_TAG_EXTRACTOR = new TagExtractor<>() {
     @Override
@@ -208,6 +212,18 @@ public final class HttpUtils {
 
 
   private HttpUtils() {
+  }
+
+  /**
+   * Validate that the request {@code uri} can be safely encoded in an HTTP message.
+   *
+   * @param uri the URI to validate
+   * @throws IllegalArgumentException when the URI contains illegal characters
+   */
+  public static void validateRequestURI(String uri) {
+    if (!HttpUtil.isEncodingSafeStartLineToken(uri)) {
+      throw new IllegalArgumentException("The request URI contains illegal characters: " + uri);
+    }
   }
 
   /**
@@ -594,6 +610,26 @@ public final class HttpUtils {
   }
 
   private static final Consumer<CharSequence> HEADER_VALUE_VALIDATOR = HttpUtils::validateHeaderValue;
+
+  private static final Set<String> FORBIDDEN_TRAILERS = Set.of(
+    "content-length", "transfer-encoding", "trailer",
+    "connection", "keep-alive", "proxy-connection", "upgrade", "te",
+    "host",
+    "authorization", "proxy-authorization", "cookie");
+
+  /**
+   * Validate trailers to send, rejecting pseudo-headers and the fields a recipient merging trailers into headers
+   * would act on: framing, connection-specific, routing, authentication and state fields.
+   *
+   * @throws IllegalArgumentException when a field cannot be a trailer
+   */
+  public static void validateTrailers(MultiMap trailers) {
+    for (String name : trailers.names()) {
+      if (name.startsWith(":") || FORBIDDEN_TRAILERS.contains(name.toLowerCase(Locale.ROOT))) {
+        throw new IllegalArgumentException("Forbidden trailer field: " + name);
+      }
+    }
+  }
 
   public static void validateHeader(CharSequence name, CharSequence value) {
     validateHeaderName(name);

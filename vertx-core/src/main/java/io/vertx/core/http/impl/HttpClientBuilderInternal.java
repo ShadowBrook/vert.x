@@ -1,7 +1,5 @@
 package io.vertx.core.http.impl;
 
-
-import io.vertx.core.Closeable;
 import io.vertx.core.Future;
 import io.vertx.core.Handler;
 import io.vertx.core.http.*;
@@ -10,6 +8,7 @@ import io.vertx.core.http.Http2ClientConfig;
 import io.vertx.core.http.HttpClientConfig;
 import io.vertx.core.http.impl.quic.QuicHttpClientTransport;
 import io.vertx.core.http.impl.tcp.TcpHttpClientTransport;
+import io.vertx.core.internal.CloseableResource;
 import io.vertx.core.internal.CloseFuture;
 import io.vertx.core.internal.ContextInternal;
 import io.vertx.core.internal.VertxInternal;
@@ -29,6 +28,7 @@ import io.vertx.core.net.impl.tcp.NetClientBuilder;
 import io.vertx.core.spi.metrics.HttpClientMetrics;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Function;
 
@@ -45,11 +45,9 @@ public final class HttpClientBuilderInternal implements HttpClientBuilder {
   private Function<HttpClientResponse, Future<RequestOptions>> redirectHandler;
   private AddressResolver<?> addressResolver;
   private LoadBalancer loadBalancer;
-  private Duration resolverIdleTimeout;
 
   public HttpClientBuilderInternal(VertxInternal vertx) {
     this.vertx = vertx;
-    this.resolverIdleTimeout = Duration.ofSeconds(10);
   }
 
   public HttpClientBuilderInternal with(HttpClientConfig config) {
@@ -118,32 +116,26 @@ public final class HttpClientBuilderInternal implements HttpClientBuilder {
     return this;
   }
 
-  public HttpClientBuilderInternal resolverIdleTimeout(Duration timeout) {
-    if (timeout.isNegative() || timeout.isZero()) {
-      throw new IllegalArgumentException("Invalid resolver idle timeout");
-    }
-    this.resolverIdleTimeout = timeout;
-    return this;
-  }
-
   private CloseFuture resolveCloseFuture() {
     ContextInternal context = vertx.getContext();
     return context != null ? context.closeFuture() : vertx.closeFuture();
   }
 
-  private EndpointResolver endpointResolver(HttpClientConfig co) {
+  private EndpointResolver endpointResolver(ClientResolverConfig config) {
     LoadBalancer _loadBalancer = loadBalancer;
     AddressResolver<?> _addressResolver = addressResolver;
     if (_addressResolver != null) {
       if (_loadBalancer == null) {
         _loadBalancer = LoadBalancer.ROUND_ROBIN;
       }
-      return new EndpointResolverImpl<>(vertx, _addressResolver.endpointResolver(vertx), _loadBalancer, resolverIdleTimeout.toMillis());
+      return new EndpointResolverImpl<>(vertx, _addressResolver.endpointResolver(vertx), _loadBalancer,
+        config.getKeepAliveTimeout(), config.getMaxKeepAlive());
     }
     return null;
   }
 
   private HttpClientImpl createHttpClientImpl(HttpClientConfig config,
+                                              ClientResolverConfig resolverConfig,
                                               ClientSSLOptions sslOptions,
                                               HttpClientMetrics<?, ?> httpMetrics,
                                               EndpointResolver resolver,
@@ -167,6 +159,16 @@ public final class HttpClientBuilderInternal implements HttpClientBuilder {
     HttpClientOptions options = HttpClientBuilderInternal.this.clientOptions;
     Handler<HttpConnection> connectHandler = connectionHandler(config);
     List<HttpVersion> versions = config.getVersions();
+    ClientRedirectConfig redirectConfig = config.getRedirectConfig();
+    if (redirectConfig == null) {
+      redirectConfig = new ClientRedirectConfig();
+    }
+    if (redirectHandler == null) {
+      redirectHandler = new DefaultRedirectHandler(
+        new ArrayList<>(redirectConfig.getSameOriginBlockedHeaders()),
+        new ArrayList<>(redirectConfig.getCrossOriginBlockedHeaders())
+      );
+    }
     return new LegacyHttpClient(
       vertx,
       resolver,
@@ -177,12 +179,15 @@ public final class HttpClientBuilderInternal implements HttpClientBuilder {
       nonProxyHosts,
       loadBalancer,
       followAlternativeServices,
-      resolverIdleTimeout,
+      resolverConfig.getKeepAliveTimeout(),
+      resolverConfig.getMaxKeepAlive(),
       config.isVerifyHost(),
+      config.isValidateUri(),
       config.isSsl(),
       config.getDefaultHost(),
       config.getDefaultPort(),
-      config.getMaxRedirects(),
+      redirectConfig.getMaxRedirects(),
+      redirectConfig.getMaxBufferedSize(),
       versions,
       sslOptions,
       connectHandler,
@@ -204,12 +209,15 @@ public final class HttpClientBuilderInternal implements HttpClientBuilder {
       List<String> nonProxyHosts,
       LoadBalancer loadBalancer,
       boolean followAlternativeServices,
-      Duration resolverIdeTimeout,
+      Duration resolverKeepAlive,
+      Duration resolverMaxTtl,
       boolean verifyHost,
+      boolean validateUri,
       boolean defaultSsl,
       String defaultHost,
       int defaultPort,
       int maxRedirects,
+      int maxRedirectBufferSize,
       List<HttpVersion> versions,
       ClientSSLOptions sslOptions,
       Handler<HttpConnection> connectHandler,
@@ -217,7 +225,11 @@ public final class HttpClientBuilderInternal implements HttpClientBuilder {
       HttpClientTransport quicTransport,
       HttpClientConfig config,
       HttpClientOptions options) {
-      super(vertx, resolver, redirectHandler, httpMetrics, poolOptions, defaultProxyOptions, nonProxyHosts, loadBalancer, followAlternativeServices, resolverIdeTimeout, verifyHost, defaultSsl, defaultHost, defaultPort, maxRedirects, versions, sslOptions, connectHandler, tcpTransport, quicTransport);
+      super(vertx, resolver, redirectHandler, httpMetrics, poolOptions, defaultProxyOptions, nonProxyHosts, loadBalancer,
+        followAlternativeServices, resolverKeepAlive, resolverMaxTtl, verifyHost, validateUri, defaultSsl, defaultHost, defaultPort,
+        maxRedirects, maxRedirectBufferSize, versions, sslOptions, connectHandler, tcpTransport, quicTransport,
+        config.getTcpConfig().getConnectTimeout() != null ? config.getTcpConfig().getConnectTimeout().toMillis() : 0L,
+        config.getQuicConfig().getConnectTimeout() != null ? config.getQuicConfig().getConnectTimeout().toMillis() : 0L);
       this.config = config;
       this.options = options;
     }
@@ -299,12 +311,19 @@ public final class HttpClientBuilderInternal implements HttpClientBuilder {
       quicTransport = null;
     }
 
+    ClientResolverConfig resolverConfig;
+    if (co.getResolverConfig() == null) {
+      resolverConfig = new ClientResolverConfig();
+    } else {
+      resolverConfig = co.getResolverConfig();
+    }
+
     HttpClientTransport transport;
     String shared;
     EndpointResolver resolver;
     List<HttpVersion> supportedVersions = co.getVersions();
     if (supportedVersions.contains(HttpVersion.HTTP_1_0) || supportedVersions.contains(HttpVersion.HTTP_1_1) || supportedVersions.contains(HttpVersion.HTTP_2)) {
-      resolver = endpointResolver(co);
+      resolver = endpointResolver(resolverConfig);
       shared = co.isShared() ? co.getName() : null;
       TcpClientConfig clientConfig = netClientConfig(co)
         .setProxyOptions(null);
@@ -335,27 +354,17 @@ public final class HttpClientBuilderInternal implements HttpClientBuilder {
       shared = null;
     }
 
-
     HttpClientConfig co2 = co;
-    CloseFuture cf = resolveCloseFuture();
-    HttpClientInternal client;
-    Closeable closeable;
+    CloseableResource<HttpClientImpl> resource;
     if (shared != null) {
-      CloseFuture closeFuture = new CloseFuture();
-      client = vertx.createSharedResource("__vertx.shared.httpClients", co.getName(), closeFuture, cf_ -> {
-        HttpClientImpl impl = createHttpClientImpl(co2, ssl, httpMetrics, resolver, redirectHandler, transport, quicTransport);
-        cf_.add(completion -> impl.close().onComplete(completion));
-        return impl;
-      });
-      HttpClientImpl real = (HttpClientImpl)client;
-      client = new CleanableHttpClient(vertx.cleaner(), real);
-      closeable = closeFuture;
+      resource = vertx.createSharedResource(
+        "__vertx.shared.httpClients",
+        co.getName(),
+        () -> createHttpClientImpl(co2, resolverConfig, ssl, httpMetrics, resolver, redirectHandler, transport, quicTransport));
     } else {
-      HttpClientImpl impl = createHttpClientImpl(co2, ssl, httpMetrics, resolver, redirectHandler, transport, quicTransport);
-      closeable = impl;
-      client = new CleanableHttpClient(vertx.cleaner(), impl);
+      resource = CloseableResource.of(createHttpClientImpl(co2, resolverConfig, ssl, httpMetrics, resolver, redirectHandler, transport, quicTransport));
     }
-    cf.add(closeable);
-    return client;
+    CloseableResource<HttpClientImpl> ccr = vertx.registerResource(resource);
+    return new CleanableHttpClient(vertx.cleaner(), ccr);
   }
 }

@@ -17,6 +17,7 @@ module io.vertx.core {
   requires java.compiler;
   requires java.logging;
   requires java.naming;
+  requires jdk.net;
 
   // Optional
 
@@ -91,10 +92,10 @@ module io.vertx.core {
   exports io.vertx.core.internal;
   exports io.vertx.core.internal.http;
   exports io.vertx.core.internal.digest;
+  exports io.vertx.core.internal.eventbus;
   exports io.vertx.core.internal.buffer;
   exports io.vertx.core.internal.net;
   exports io.vertx.core.internal.net.endpoint;
-  exports io.vertx.core.internal.quic;
   exports io.vertx.core.internal.pool;
   exports io.vertx.core.internal.tls;
   exports io.vertx.core.internal.threadchecker;

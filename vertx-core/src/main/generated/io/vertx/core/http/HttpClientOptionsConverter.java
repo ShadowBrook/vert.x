@@ -62,6 +62,11 @@ public class HttpClientOptionsConverter {
             obj.setVerifyHost((Boolean)member.getValue());
           }
           break;
+        case "validateUri":
+          if (member.getValue() instanceof Boolean) {
+            obj.setValidateUri((Boolean)member.getValue());
+          }
+          break;
         case "decompressionSupported":
           if (member.getValue() instanceof Boolean) {
             obj.setDecompressionSupported((Boolean)member.getValue());
@@ -127,6 +132,31 @@ public class HttpClientOptionsConverter {
             obj.setMaxRedirects(((Number)member.getValue()).intValue());
           }
           break;
+        case "maxRedirectBufferedSize":
+          if (member.getValue() instanceof Number) {
+            obj.setMaxRedirectBufferedSize(((Number)member.getValue()).intValue());
+          }
+          break;
+        case "sameOriginRedirectBlockedHeaders":
+          if (member.getValue() instanceof JsonArray) {
+            java.util.LinkedHashSet<java.lang.String> list =  new java.util.LinkedHashSet<>();
+            ((Iterable<Object>)member.getValue()).forEach( item -> {
+              if (item instanceof String)
+                list.add((String)item);
+            });
+            obj.setSameOriginRedirectBlockedHeaders(list);
+          }
+          break;
+        case "crossOriginRedirectBlockedHeaders":
+          if (member.getValue() instanceof JsonArray) {
+            java.util.LinkedHashSet<java.lang.String> list =  new java.util.LinkedHashSet<>();
+            ((Iterable<Object>)member.getValue()).forEach( item -> {
+              if (item instanceof String)
+                list.add((String)item);
+            });
+            obj.setCrossOriginRedirectBlockedHeaders(list);
+          }
+          break;
         case "forceSni":
           if (member.getValue() instanceof Boolean) {
             obj.setForceSni((Boolean)member.getValue());
@@ -152,11 +182,6 @@ public class HttpClientOptionsConverter {
             obj.setName((String)member.getValue());
           }
           break;
-        case "followAlternativeServices":
-          if (member.getValue() instanceof Boolean) {
-            obj.setFollowAlternativeServices((Boolean)member.getValue());
-          }
-          break;
       }
     }
   }
@@ -176,6 +201,7 @@ public class HttpClientOptionsConverter {
     json.put("pipelining", obj.isPipelining());
     json.put("pipeliningLimit", obj.getPipeliningLimit());
     json.put("verifyHost", obj.isVerifyHost());
+    json.put("validateUri", obj.isValidateUri());
     json.put("decompressionSupported", obj.isDecompressionSupported());
     if (obj.getDefaultHost() != null) {
       json.put("defaultHost", obj.getDefaultHost());
@@ -198,6 +224,17 @@ public class HttpClientOptionsConverter {
     json.put("http2ClearTextUpgrade", obj.isHttp2ClearTextUpgrade());
     json.put("http2ClearTextUpgradeWithPreflightRequest", obj.isHttp2ClearTextUpgradeWithPreflightRequest());
     json.put("maxRedirects", obj.getMaxRedirects());
+    json.put("maxRedirectBufferedSize", obj.getMaxRedirectBufferedSize());
+    if (obj.getSameOriginRedirectBlockedHeaders() != null) {
+      JsonArray array = new JsonArray();
+      obj.getSameOriginRedirectBlockedHeaders().forEach(item -> array.add(item));
+      json.put("sameOriginRedirectBlockedHeaders", array);
+    }
+    if (obj.getCrossOriginRedirectBlockedHeaders() != null) {
+      JsonArray array = new JsonArray();
+      obj.getCrossOriginRedirectBlockedHeaders().forEach(item -> array.add(item));
+      json.put("crossOriginRedirectBlockedHeaders", array);
+    }
     json.put("forceSni", obj.isForceSni());
     json.put("decoderInitialBufferSize", obj.getDecoderInitialBufferSize());
     if (obj.getTracingPolicy() != null) {
@@ -207,6 +244,5 @@ public class HttpClientOptionsConverter {
     if (obj.getName() != null) {
       json.put("name", obj.getName());
     }
-    json.put("followAlternativeServices", obj.getFollowAlternativeServices());
   }
 }

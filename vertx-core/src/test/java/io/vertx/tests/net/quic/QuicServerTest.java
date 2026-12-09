@@ -19,8 +19,9 @@ import io.netty.util.NetUtil;
 import io.vertx.core.*;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.ClientAuth;
-import io.vertx.core.internal.quic.QuicConnectionInternal;
-import io.vertx.core.internal.quic.QuicStreamInternal;
+import io.vertx.core.internal.net.QuicConnectionInternal;
+import io.vertx.core.internal.net.QuicStreamInternal;
+import io.vertx.core.internal.streams.WriteResult;
 import io.vertx.core.net.*;
 import io.vertx.core.transport.Transport;
 import io.vertx.test.core.TestUtils;
@@ -375,6 +376,42 @@ public class QuicServerTest extends VertxTestBase {
   }
 
   @Test
+  public void testClientHalfClose() throws Exception {
+    QuicServer server = vertx.createQuicServer(SSL_OPTIONS);
+    server.connectHandler(conn -> {
+      conn.streamHandler(stream -> {
+        AtomicInteger seq = new AtomicInteger();
+        ((QuicStreamInternal)stream).eventHandler(event -> {
+          seq.compareAndSet(0, 1);
+        });
+        stream.endHandler(v -> {
+          seq.compareAndSet(1, 2);
+          vertx.setTimer(10, id -> {
+            stream.end();
+          });
+        });
+        stream.closeHandler(v -> {
+          Assert.assertEquals(2, seq.get());
+          testComplete();
+        });
+      });
+    });
+    server.bind(SocketAddress.inetSocketAddress(9999, "localhost")).await();
+    QuicTestClient client = new QuicTestClient(vertx);
+    try {
+      QuicTestClient.Connection connection = client.connect(new InetSocketAddress(NetUtil.LOCALHOST4, 9999));
+      QuicTestClient.Stream stream = connection.newStream();
+      stream.create();
+      stream.write("ping");
+      stream.close();
+      await();
+    } finally {
+      client.close();
+      server.close().await();
+    }
+  }
+
+  @Test
   public void testClientReset() throws Exception {
     waitFor(2);
     disableThreadChecks();
@@ -383,10 +420,12 @@ public class QuicServerTest extends VertxTestBase {
       conn.streamHandler(stream -> {
         stream.resetHandler(code -> {
           Assert.assertEquals(4L, (long)code);
+          long now = System.nanoTime();
+          stream.closeHandler(v -> {
+            Assert.assertTrue(System.nanoTime() - now < TimeUnit.SECONDS.toNanos(1));
+            complete();
+          });
           stream.end();
-        });
-        stream.closeHandler(v -> {
-          complete();
         });
       });
     });
@@ -752,7 +791,7 @@ public class QuicServerTest extends VertxTestBase {
     client.tokenHandler((token) -> {
       if (executed.compareAndSet(false, true)) {
         try {
-          Thread.sleep(20);
+          Thread.sleep(500);
         } catch (InterruptedException e) {
           throw new RuntimeException(e);
         }
@@ -1011,6 +1050,36 @@ public class QuicServerTest extends VertxTestBase {
       server.close().await();
     }
     assertWaitUntil(() -> exceptionCaught.get() != null);
+  }
+
+  @Test
+  public void testWriteResult() throws Exception {
+    QuicServer server = vertx.createQuicServer(SSL_OPTIONS);
+    server.streamHandler(stream -> {
+      stream.handler(buff -> {
+        while (true) {
+          WriteResult writeResult = (WriteResult) stream.write(buff);
+          if (!writeResult.isWritable()) {
+            writeResult.drainHandler(v -> {
+              testComplete();
+            });
+            break;
+          }
+        }
+      });
+    });
+    server.bind(SocketAddress.inetSocketAddress(9999, "localhost")).await();
+    QuicTestClient client = new QuicTestClient(vertx);
+    try {
+      QuicTestClient.Connection connection = client.connect(new InetSocketAddress(NetUtil.LOCALHOST4, 9999));
+      QuicTestClient.Stream stream = connection.newStream();
+      stream.create();
+      stream.write("ping");
+      await();
+    } finally {
+      client.close();
+      server.close().await();
+    }
   }
 
   /*  @Test

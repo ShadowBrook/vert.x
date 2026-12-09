@@ -10,15 +10,17 @@
  */
 package io.vertx.core.http.impl;
 
+import io.netty.buffer.ByteBufAllocator;
 import io.vertx.core.Future;
 import io.vertx.core.Handler;
 import io.vertx.core.MultiMap;
 import io.vertx.core.buffer.Buffer;
-import io.vertx.core.http.HttpConnection;
-import io.vertx.core.http.HttpFrame;
-import io.vertx.core.http.HttpVersion;
-import io.vertx.core.http.StreamPriority;
+import io.vertx.core.internal.buffer.BufferInternal;
+import io.vertx.core.http.*;
 import io.vertx.core.internal.ContextInternal;
+import io.vertx.core.internal.streams.WriteResult;
+import io.vertx.core.internal.http.ContentDecoder;
+import io.vertx.core.internal.http.ContentEncoder;
 
 /**
  * @author <a href="mailto:julien@julienviet.com">Julien Viet</a>
@@ -40,17 +42,45 @@ public interface HttpStream {
 
   HttpConnection connection();
   ContextInternal context();
+  ByteBufAllocator allocator();
 
-  Future<Void> writeChunk(Buffer buf, boolean end);
+  /**
+   * @return the encoder of the outbound content of this stream
+   */
+  ContentEncoder contentEncoder();
+
+  WriteResult end(MultiMap trailers);
+
+  default WriteResult write(Buffer buf) {
+    return contentEncoder().write(((BufferInternal)buf).getByteBuf());
+  }
+
+  default WriteResult end(Buffer buf) {
+    return contentEncoder().end(((BufferInternal)buf).getByteBuf());
+  }
+
+  default WriteResult end() {
+    return contentEncoder().end();
+  }
+
   Future<Void> writeFrame(int type, int flags, Buffer payload);
   Future<Void> writeReset(long code);
 
   Future<Boolean> cancel();
 
+  /**
+   * Sets a decoder for the content of this stream. The decoder must be set early in the lifecycle of the stream, before
+   * any chunk is received. A previously set decoder is closed with a {@link HttpClosedException}.
+   *
+   * @param decoder the decoder
+   * @return the result of the decoder, failed when the decoder fails or is closed before the end of the content
+   * @throws IllegalStateException when the content has already started
+   */
+  <T> Future<T> contentDecoder(ContentDecoder<T> decoder);
+
   HttpStream resetHandler(Handler<Long> handler);
   HttpStream exceptionHandler(Handler<Throwable> handler);
   HttpStream customFrameHandler(Handler<HttpFrame> handler);
-  HttpStream dataHandler(Handler<Buffer> handler);
   HttpStream trailersHandler(Handler<MultiMap> handler);
   HttpStream priorityChangeHandler(Handler<StreamPriority> handler);
   HttpStream closeHandler(Handler<Void> handler);
@@ -59,8 +89,6 @@ public interface HttpStream {
   boolean isWritable();
 
   HttpStream setWriteQueueMaxSize(int maxSize);
-  HttpStream pause();
-  HttpStream fetch(long amount);
 
   StreamPriority priority();
   HttpStream updatePriority(StreamPriority streamPriority);

@@ -10,7 +10,13 @@
  */
 package io.vertx.core.http.impl.http2.multiplex;
 
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelPipeline;
+import io.netty.handler.codec.http.DefaultHttpHeadersFactory;
+import io.netty.handler.codec.http.DefaultHttpRequest;
+import io.netty.handler.codec.http.DefaultLastHttpContent;
+import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.HttpServerUpgradeHandler;
 import io.netty.handler.codec.http2.Http2CodecUtil;
 import io.netty.handler.codec.http2.Http2FrameCodec;
@@ -21,6 +27,7 @@ import io.vertx.core.Handler;
 import io.vertx.core.http.impl.CompressionManager;
 import io.vertx.core.http.impl.HttpServerConnection;
 import io.vertx.core.http.impl.http2.Http2ServerChannelInitializer;
+import io.vertx.core.http.impl.tcp.HttpServerConnectionInitializer;
 import io.vertx.core.internal.ContextInternal;
 import io.vertx.core.internal.net.SslChannelProvider;
 import io.vertx.core.internal.tls.SslContextManager;
@@ -31,6 +38,7 @@ import java.util.function.Supplier;
 
 public class Http2MultiplexServerChannelInitializer implements Http2ServerChannelInitializer {
 
+  private final HttpServerConnectionInitializer initializer;
   private final CompressionManager compressionManager;
   private final boolean decompressionSupported;
   private final Http2Settings initialSettings;
@@ -40,7 +48,8 @@ public class Http2MultiplexServerChannelInitializer implements Http2ServerChanne
   private final int maxSmallContinuationFrames;
   private final boolean logEnabled;
 
-  public Http2MultiplexServerChannelInitializer(ContextInternal context,
+  public Http2MultiplexServerChannelInitializer(HttpServerConnectionInitializer initializer,
+                                                ContextInternal context,
                                                 CompressionManager compressionManager,
                                                 boolean decompressionSupported,
                                                 HttpServerMetrics<?, ?> httpMetrics,
@@ -66,6 +75,7 @@ public class Http2MultiplexServerChannelInitializer implements Http2ServerChanne
       connection.metric(connectionMetric);
       return connection;
     };
+    this.initializer = initializer;
     this.initialSettings = initialSettings;
     this.connectionFactory = connectionFactory;
     this.compressionManager = compressionManager;
@@ -86,7 +96,7 @@ public class Http2MultiplexServerChannelInitializer implements Http2ServerChanne
 
     Http2FrameCodec frameCodec = new Http2CustomFrameCodecBuilder(compressionManager, decompressionSupported)
       .server(true)
-      .decoderEnforceMaxSmallContinuationFrames(rstFloodWindowDuration)
+      .decoderEnforceMaxSmallContinuationFrames(maxSmallContinuationFrames)
       .decoderEnforceMaxRstFramesPerWindow(rstFloodMaxRstFramePerWindow, rstFloodWindowDuration)
       .encoderEnforceMaxRstFramesPerWindow(rstFloodMaxRstFramePerWindow, rstFloodWindowDuration)
       .initialSettings(initialSettings)
@@ -113,6 +123,9 @@ public class Http2MultiplexServerChannelInitializer implements Http2ServerChanne
           initialSettings);
         Http2FrameCodec frameCodec = new Http2CustomFrameCodecBuilder(compressionManager, decompressionSupported)
           .server(true)
+          .decoderEnforceMaxSmallContinuationFrames(maxSmallContinuationFrames)
+          .decoderEnforceMaxRstFramesPerWindow(rstFloodMaxRstFramePerWindow, rstFloodWindowDuration)
+          .encoderEnforceMaxRstFramesPerWindow(rstFloodMaxRstFramePerWindow, rstFloodWindowDuration)
           .initialSettings(initialSettings)
           .logEnabled(logEnabled)
           .build();
@@ -142,6 +155,44 @@ public class Http2MultiplexServerChannelInitializer implements Http2ServerChanne
       }
     };
     // Make max buffered configurable
-    pipeline.addBefore("handler", "h2c", new HttpServerUpgradeHandler(sourceCodec, upgradeCodecFactory, 128 * 1024));
+    pipeline.addBefore("handler", "h2c", new HttpServerUpgradeHandler(
+      sourceCodec,
+      upgradeCodecFactory,
+      128 * 1024,
+      DefaultHttpHeadersFactory.headersFactory(),
+      DefaultHttpHeadersFactory.trailersFactory(), true
+    ));
+    pipeline.addAfter("h2c", "h2c-fallback", new ChannelInboundHandlerAdapter() {
+
+      private boolean removed = false;
+
+      @Override
+      public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
+        if (!removed) {
+          removed = true;
+          initializer.configureHttp1Handler(ctx.pipeline(), sslContextManager);
+          ctx.pipeline().remove(this);
+          if (msg instanceof FullHttpRequest) {
+            FullHttpRequest fullRequest = (FullHttpRequest) msg;
+            DefaultHttpRequest request = new DefaultHttpRequest(fullRequest.protocolVersion(), fullRequest.method(), fullRequest.uri(), fullRequest.headers());
+            request.setDecoderResult(fullRequest.decoderResult());
+            ctx.fireChannelRead(request);
+            ctx.fireChannelRead(new DefaultLastHttpContent(fullRequest.content(), fullRequest.trailingHeaders()));
+            return;
+          }
+        }
+        super.channelRead(ctx, msg);
+      }
+      @Override
+      public void userEventTriggered(ChannelHandlerContext ctx, Object evt) throws Exception {
+        if (evt instanceof HttpServerUpgradeHandler.UpgradeEvent) {
+          if (!removed) {
+            removed = true;
+            ctx.pipeline().remove(this);
+          }
+        }
+        super.userEventTriggered(ctx, evt);
+      }
+    });
   }
 }

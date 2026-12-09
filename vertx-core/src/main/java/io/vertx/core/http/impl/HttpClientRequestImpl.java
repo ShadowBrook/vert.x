@@ -11,7 +11,9 @@
 
 package io.vertx.core.http.impl;
 
+import io.vertx.core.internal.http.ContentEncoder;
 import io.netty.handler.codec.http.HttpHeaderNames;
+import io.netty.handler.codec.http.HttpHeaderValues;
 import io.netty.handler.codec.http.multipart.HttpPostRequestEncoder;
 import io.vertx.codegen.annotations.Nullable;
 import io.vertx.core.*;
@@ -20,12 +22,22 @@ import io.vertx.core.internal.ContextInternal;
 import io.vertx.core.internal.buffer.BufferInternal;
 import io.vertx.core.http.*;
 import io.vertx.core.impl.Arguments;
+import io.vertx.core.internal.http.HttpClientRequestInternal;
+import io.vertx.core.internal.streams.FailedWrite;
+import io.vertx.core.internal.streams.WriteResult;
 import io.vertx.core.internal.logging.Logger;
 import io.vertx.core.internal.logging.LoggerFactory;
 import io.vertx.core.net.HostAndPort;
 import io.vertx.core.net.ProxyOptions;
 import io.vertx.core.net.ProxyType;
 
+import java.util.ArrayList;
+import java.util.List;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufUtil;
+import io.netty.buffer.Unpooled;
+import io.netty.util.ReferenceCountUtil;
+import io.netty.buffer.CompositeByteBuf;
 import java.util.Base64;
 import java.util.Map;
 import java.util.Objects;
@@ -37,10 +49,9 @@ import static io.vertx.core.http.impl.HttpClientImpl.ABS_URI_START_PATTERN;
 /**
  * @author <a href="http://tfox.org">Tim Fox</a>
  */
-public class HttpClientRequestImpl extends HttpClientRequestBase implements HttpClientRequest {
+public class HttpClientRequestImpl extends HttpClientRequestBase implements HttpClientRequest, ContentEncoder {
 
   static final Logger log = LoggerFactory.getLogger(HttpClientRequestImpl.class);
-
   private final Promise<Void> endPromise;
   private final Future<Void> endFuture;
   private boolean chunked;
@@ -53,18 +64,19 @@ public class HttpClientRequestImpl extends HttpClientRequestBase implements Http
   private int maxRedirects;
   private int numberOfRedirections;
   private final MultiMap headers;
+  private MultiMap trailers;
   private boolean trailersSent;
   private boolean headersSent;
-  private StreamPriority priority;
   private boolean isConnect;
   private String traceOperation;
+  private int maxRedirectBufferSize = HttpClientOptions.DEFAULT_MAX_REDIRECT_BUFFERED_SIZE;
+  private List<Buffer> bodyBuffer;
 
-  public HttpClientRequestImpl(HttpConnection connection, HttpClientStream stream) {
-    super(connection, stream, stream.context().promise(), HttpMethod.GET, "/");
+  public HttpClientRequestImpl(HostAndPort authority, HttpConnection connection, HttpClientStream stream, boolean validateUri) {
+    super(authority, connection, stream, stream.context().promise(), HttpMethod.GET, "/", validateUri);
     this.chunked = false;
     this.endPromise = context.promise();
     this.endFuture = endPromise.future();
-    this.priority = HttpUtils.DEFAULT_STREAM_PRIORITY;
     this.numberOfRedirections = 0;
     this.headers = stream.connection().newHttpRequestHeaders();
 
@@ -89,7 +101,7 @@ public class HttpClientRequestImpl extends HttpClientRequestBase implements Http
     Boolean followRedirects = options.getFollowRedirects();
     long idleTimeout = options.getIdleTimeout();
     ProxyOptions proxyOptions = options.getProxyOptions();
-    if (proxyOptions != null && !useSSL && proxyOptions.getType() == ProxyType.HTTP) {
+    if (proxyOptions != null && !useSSL && (proxyOptions.getType() == ProxyType.HTTP || proxyOptions.getType() == ProxyType.HTTPS)) {
       HostAndPort authority = conn.authority();
       if (!ABS_URI_START_PATTERN.matcher(requestURI).find()) {
         int defaultPort = 80;
@@ -161,6 +173,18 @@ public class HttpClientRequestImpl extends HttpClientRequestBase implements Http
   }
 
   @Override
+  public synchronized HttpClientRequest maxRedirectBufferSize(int maxRedirectBufferSize) {
+    Arguments.require(maxRedirectBufferSize >= 0, "Max redirect buffer size must be >= 0");
+    this.maxRedirectBufferSize = maxRedirectBufferSize;
+    return this;
+  }
+
+  @Override
+  public synchronized int maxRedirectBufferSize() {
+    return maxRedirectBufferSize;
+  }
+
+  @Override
   public int numberOfRedirections() {
     return numberOfRedirections;
   }
@@ -203,7 +227,46 @@ public class HttpClientRequestImpl extends HttpClientRequestBase implements Http
   }
 
   @Override
-  public synchronized HttpClientRequest setWriteQueueMaxSize(int maxSize) {
+  public synchronized MultiMap trailers() {
+    if (trailers == null) {
+      if (getMethod() == HttpMethod.CONNECT) {
+        throw new IllegalStateException("A CONNECT request cannot send trailers");
+      }
+      trailers = stream.connection().newHttpRequestHeaders();
+    }
+    return trailers;
+  }
+
+  @Override
+  public synchronized HttpClientRequest putTrailer(String name, String value) {
+    checkEnded();
+    trailers().set(name, value);
+    return this;
+  }
+
+  @Override
+  public synchronized HttpClientRequest putTrailer(CharSequence name, CharSequence value) {
+    checkEnded();
+    trailers().set(name, value);
+    return this;
+  }
+
+  @Override
+  public synchronized HttpClientRequest putTrailer(String name, Iterable<String> values) {
+    checkEnded();
+    trailers().set(name, values);
+    return this;
+  }
+
+  @Override
+  public synchronized HttpClientRequest putTrailer(CharSequence name, Iterable<CharSequence> values) {
+    checkEnded();
+    trailers().set(name, values);
+    return this;
+  }
+
+  @Override
+  public synchronized HttpClientRequestInternal setWriteQueueMaxSize(int maxSize) {
     checkEnded();
     stream.setWriteQueueMaxSize(maxSize);
     return this;
@@ -226,7 +289,7 @@ public class HttpClientRequestImpl extends HttpClientRequestBase implements Http
     return exceptionHandler;
   }
 
-  public synchronized HttpClientRequest exceptionHandler(Handler<Throwable> handler) {
+  public synchronized HttpClientRequestInternal exceptionHandler(Handler<Throwable> handler) {
     if (handler != null) {
       checkEnded();
       this.exceptionHandler = handler;
@@ -237,7 +300,7 @@ public class HttpClientRequestImpl extends HttpClientRequestBase implements Http
   }
 
   @Override
-  public synchronized HttpClientRequest drainHandler(Handler<Void> handler) {
+  public synchronized HttpClientRequestInternal drainHandler(Handler<Void> handler) {
     if (handler != null) {
       checkEnded();
     }
@@ -324,6 +387,14 @@ public class HttpClientRequestImpl extends HttpClientRequestBase implements Http
 
   @Override
   public Future<HttpClientResponse> connect() {
+    synchronized (this) {
+      if (chunked || headers.contains(CONTENT_LENGTH) || headers.contains(TRANSFER_ENCODING)) {
+        return context.failedFuture(new IllegalStateException("A tunnel request cannot declare content-length or transfer-encoding"));
+      }
+      if (trailers != null) {
+        return context.failedFuture(new IllegalStateException("A tunnel request cannot send trailers"));
+      }
+    }
     doWrite(null, false, true);
     return response();
   }
@@ -384,13 +455,29 @@ public class HttpClientRequestImpl extends HttpClientRequestBase implements Http
     next.pushHandler(pushHandler());
     next.setFollowRedirects(true);
     next.setMaxRedirects(maxRedirects);
-    ((HttpClientRequestImpl)next).numberOfRedirections = numberOfRedirections + 1;
+    HttpClientRequestImpl nextImpl = (HttpClientRequestImpl) next;
+    nextImpl.numberOfRedirections = numberOfRedirections + 1;
+    nextImpl.bodyBuffer = bodyBuffer;
     endFuture.onComplete(ar -> {
       if (ar.succeeded()) {
         if (timeoutMs > 0) {
           next.idleTimeout(timeoutMs);
         }
-        next.end();
+        if (next.getMethod() == HttpMethod.QUERY && bodyBuffer != null && !bodyBuffer.isEmpty()) {
+          Buffer redirectBody;
+          if (bodyBuffer.size() == 1) {
+            redirectBody = bodyBuffer.get(0);
+          } else {
+            CompositeByteBuf composite = Unpooled.compositeBuffer();
+            for (Buffer b : bodyBuffer) {
+              composite.addComponent(true, ((BufferInternal) b).getByteBuf());
+            }
+            redirectBody = BufferInternal.buffer(composite);
+          }
+          next.end(redirectBody);
+        } else {
+          next.end();
+        }
       } else {
         next.reset(0);
       }
@@ -449,104 +536,206 @@ public class HttpClientRequestImpl extends HttpClientRequestBase implements Http
 
   @Override
   public Future<Void> end(String chunk) {
-    return write(BufferInternal.buffer(chunk), true);
+    return write(BufferInternal.buffer(chunk).getByteBuf(), true);
   }
 
   @Override
   public Future<Void> end(String chunk, String enc) {
     Objects.requireNonNull(enc, "no null encoding accepted");
-    return write(BufferInternal.buffer(chunk, enc), true);
+    return write(BufferInternal.buffer(chunk, enc).getByteBuf(), true);
   }
 
   @Override
-  public Future<Void> end(Buffer chunk) {
+  public WriteResult end(Buffer chunk) {
     if (chunk == null) {
       throw new NullPointerException("no null chunk accepted");
     }
-    return write(chunk, true);
+    return write(((BufferInternal) chunk).getByteBuf(), true);
   }
 
   @Override
-  public Future<Void> end() {
+  public WriteResult end() {
     return write(null, true);
   }
 
   @Override
-  public Future<Void> write(Buffer chunk) {
+  public WriteResult write(Buffer chunk) {
     if (chunk == null) {
       throw new NullPointerException("no null chunk accepted");
     }
-    return write(chunk, false);
+    return write(((BufferInternal) chunk).getByteBuf(), false);
   }
 
   @Override
   public Future<Void> write(String chunk) {
-    return write(BufferInternal.buffer(chunk), false);
+    return write(BufferInternal.buffer(chunk).getByteBuf(), false);
   }
 
   @Override
   public Future<Void> write(String chunk, String enc) {
     Objects.requireNonNull(enc, "no null encoding accepted");
-    return write(BufferInternal.buffer(chunk, enc), false);
+    return write(BufferInternal.buffer(chunk, enc).getByteBuf(), false);
   }
 
-  private Future<Void> write(Buffer buff, boolean end) {
+  @Override
+  public ContentEncoder contentEncoder() {
+    return this;
+  }
+
+  @Override
+  public WriteResult write(ByteBuf chunk) {
+    return write(chunk, false);
+  }
+
+  @Override
+  public WriteResult end(ByteBuf chunk) {
+    return write(chunk, true);
+  }
+
+  private WriteResult write(ByteBuf buff, boolean end) {
     return doWrite(buff, end, false);
   }
 
-  private Future<Void> doWrite(Buffer buff, boolean end, boolean connect) {
-    boolean writeHead;
-    boolean writeEnd;
-    boolean chunked;
-    synchronized (this) {
-      if (reset != null) {
-        return context.failedFuture(reset);
-      }
-      if (trailersSent) {
-        return context.failedFuture(new IllegalStateException("Request already complete"));
-      }
-      if (!headersSent) {
-        if (!connect) {
-          boolean requiresContentLength = !this.chunked && !headers.contains(CONTENT_LENGTH);
-          if (end) {
-            if (buff != null && requiresContentLength) {
-              headers().set(CONTENT_LENGTH, HttpUtils.positiveLongToString(buff.length()));
+  private WriteResult doWrite(ByteBuf buff, boolean end, boolean connect) {
+    boolean written = false;
+    try {
+      boolean writeHead;
+      boolean writeEnd;
+      MultiMap trailers;
+      Throwable failure;
+      synchronized (this) {
+        if (reset != null) {
+          return new FailedWrite(context, reset);
+        }
+        if (trailersSent) {
+          return new FailedWrite(context, new IllegalStateException("Request already complete"));
+        }
+        if (followRedirects && getMethod() == HttpMethod.QUERY) {
+          if (buff != null) {
+            int currentLen = 0;
+            if (bodyBuffer != null) {
+              for (Buffer b : bodyBuffer) {
+                currentLen += b.length();
+              }
             }
-          } else if (requiresContentLength) {
-            headers.set(TRANSFER_ENCODING, CHUNKED);
-            this.chunked = true;
+            if (currentLen + buff.readableBytes() > maxRedirectBufferSize) {
+              followRedirects = false;
+              bodyBuffer = null;
+            } else {
+              if (bodyBuffer == null) {
+                bodyBuffer = new ArrayList<>();
+              }
+              bodyBuffer.add(Buffer.buffer(ByteBufUtil.getBytes(buff)));
+            }
           }
         }
-        headersSent = true;
-        isConnect = connect;
-        writeHead = true;
-      } else {
-        writeHead = false;
+        trailers = this.trailers;
+        failure = end && trailers != null ? checkTrailers(trailers) : null;
+        if (failure == null && !headersSent) {
+          if (!connect) {
+            if (trailers != null && version() == HttpVersion.HTTP_1_1 && !headers.contains(CONTENT_LENGTH)) {
+              chunked = true;
+            }
+            boolean requiresContentLength = !this.chunked && !headers.contains(CONTENT_LENGTH);
+            if (end) {
+              if (buff != null && requiresContentLength) {
+                headers().set(CONTENT_LENGTH, HttpUtils.positiveLongToString(buff.readableBytes()));
+              }
+            } else if (requiresContentLength) {
+              chunked = true;
+            }
+            if (chunked) {
+              headers.set(TRANSFER_ENCODING, CHUNKED);
+            }
+          }
+          HttpVersion version = stream.version();
+          if (version == HttpVersion.HTTP_2 || version == HttpVersion.HTTP_3) {
+            headers.remove(CONNECTION);
+            headers.remove(KEEP_ALIVE);
+            headers.remove(PROXY_CONNECTION);
+            headers.remove(TRANSFER_ENCODING);
+            headers.remove(UPGRADE);
+            boolean teTrailers = headers.contains(TE, HttpHeaderValues.TRAILERS, true);
+            headers.remove(TE);
+            if (teTrailers) {
+              headers.set(TE, HttpHeaderValues.TRAILERS);
+            }
+          }
+          headersSent = true;
+          isConnect = connect;
+          writeHead = true;
+        } else {
+          writeHead = false;
+        }
+        writeEnd = !isConnect && end;
+        trailersSent = end;
       }
-      chunked = this.chunked;
-      writeEnd = !isConnect && end;
-      trailersSent = end;
-    }
 
-    Future<Void> future;
-    if (writeHead) {
-      HttpMethod method = getMethod();
-      String uri = getURI();
-      if (uri.isEmpty()) {
-        uri = "/";
+      if (failure != null) {
+        reset(0, failure);
+        return new FailedWrite(context, failure);
       }
-      HttpRequestHead head = new HttpRequestHead(ssl ? "https" : "http", method, uri, headers, authority(), absoluteURI(), traceOperation);
-      future = stream.writeHead(head, chunked, buff, writeEnd, priority, connect);
-    } else {
-      if (buff == null && !end) {
-        throw new IllegalArgumentException();
+      if (writeHead) {
+        stream.head(head());
       }
-      future = stream.writeChunk(buff, writeEnd);
+      ContentEncoder encoder = stream.contentEncoder();
+      WriteResult future;
+      if (writeEnd && trailers != null) {
+        if (buff != null) {
+          encoder.write(buff);
+          written = true;
+        }
+        future = stream.end(trailers);
+      } else if (writeEnd) {
+        future = buff != null ? encoder.end(buff) : encoder.end();
+        written = true;
+      } else if (buff != null) {
+        future = encoder.write(buff);
+        written = true;
+      } else if (writeHead) {
+        future = encoder.write(Unpooled.EMPTY_BUFFER);
+      } else if (!end) {
+        future = new FailedWrite(context, "Head already sent");
+      } else {
+        future = new FailedWrite(context, "A CONNECT request cannot be ended");
+      }
+      if (end) {
+        tryComplete();
+      }
+      return future;
+    } finally {
+      if (!written) {
+        ReferenceCountUtil.release(buff);
+      }
     }
-    if (end) {
-      tryComplete();
+  }
+
+  private HttpRequestHead head() {
+    HttpMethod method = getMethod();
+    String uri = getURI();
+    if (uri.isEmpty()) {
+      uri = "/";
     }
-    return future;
+    return new HttpRequestHead(ssl ? "https" : "http", method, uri, headers, authority(), traceOperation);
+  }
+
+  private Throwable checkTrailers(MultiMap trailers) {
+    if (getMethod() == HttpMethod.CONNECT) {
+      return new IllegalStateException("A CONNECT request cannot send trailers");
+    }
+    HttpVersion version = version();
+    if (version == HttpVersion.HTTP_1_0) {
+      return new IllegalStateException("HTTP/1.0 cannot send trailers");
+    }
+    if (version == HttpVersion.HTTP_1_1 && !(headersSent ? chunked : chunked || !headers.contains(CONTENT_LENGTH))) {
+      return new IllegalStateException("HTTP/1.1 trailers require chunked encoding");
+    }
+    try {
+      HttpUtils.validateTrailers(trailers);
+    } catch (IllegalArgumentException e) {
+      return e;
+    }
+    return null;
   }
 
   private void checkEnded() {
@@ -557,11 +746,7 @@ public class HttpClientRequestImpl extends HttpClientRequestBase implements Http
 
   @Override
   public synchronized HttpClientRequest setStreamPriority(StreamPriority priority) {
-    if (headersSent) {
-      stream.updatePriority(priority);
-    } else {
-      this.priority = priority;
-    }
+    stream.updatePriority(priority);
     return this;
   }
 

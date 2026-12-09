@@ -33,7 +33,7 @@ public class HttpServerConfig {
    */
   public static final int DEFAULT_HTTP3_PORT = 443;
 
-  public static final Set<HttpVersion> DEFAULT_VERSIONS = Collections.unmodifiableSet(EnumSet.of(HttpVersion.HTTP_1_1, HttpVersion.HTTP_2));
+  public static final Set<HttpVersion> DEFAULT_VERSIONS = Collections.unmodifiableSet(EnumSet.of(HttpVersion.HTTP_1_0, HttpVersion.HTTP_1_1, HttpVersion.HTTP_2));
 
   public static final long DEFAULT_QUIC_INITIAL_MAX_DATA = 10_485_760L;
   public static final long DEFAULT_QUIC_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL = 0L;
@@ -64,7 +64,6 @@ public class HttpServerConfig {
   private FormDecoderConfig formDecoderConfig;
   private QueryParamDecoderConfig queryParamDecoderConfig;
   private boolean handle100ContinueAutomatically;
-  private boolean strictThreadMode;
   private ObservabilityConfig observabilityConfig;
   private Http1ServerConfig http1Config;
   private Http2ServerConfig http2Config;
@@ -103,12 +102,12 @@ public class HttpServerConfig {
       if (options.isUseAlpn()) {
         versions = EnumSet.copyOf(options.getAlpnVersions());
       } else {
-        versions = EnumSet.of(HttpVersion.HTTP_1_1);
+        versions = EnumSet.of(HttpVersion.HTTP_1_1, HttpVersion.HTTP_1_0);
       }
     } else if (options.isHttp2ClearTextEnabled()) {
       versions = EnumSet.copyOf(DEFAULT_VERSIONS);
     } else {
-      versions = EnumSet.of(HttpVersion.HTTP_1_1);
+      versions = EnumSet.of(HttpVersion.HTTP_1_1, HttpVersion.HTTP_1_0);
     }
 
     ObservabilityConfig observabilityConfig = null;
@@ -124,10 +123,17 @@ public class HttpServerConfig {
       .setMaxFields(options.getMaxFormFields())
       .setMaxBufferedBytes(options.getMaxFormBufferedBytes());
 
+    QueryParamDecoderConfig queryParamDecoderConfig;
+    if (options.isUseSemicolonAsQueryParamDelimiter() == QueryParamDecoderConfig.DEFAULT_USE_SEMICOLON_AS_DELIMITER) {
+      queryParamDecoderConfig = null;
+    } else {
+      queryParamDecoderConfig = new QueryParamDecoderConfig().setUseSemicolonAsDelimiter(!QueryParamDecoderConfig.DEFAULT_USE_SEMICOLON_AS_DELIMITER);
+    }
+
     this.versions = versions;
     this.formDecoderConfig = formDecoderConfig;
+    this.queryParamDecoderConfig = queryParamDecoderConfig;
     this.handle100ContinueAutomatically = options.isHandle100ContinueAutomatically();
-    this.strictThreadMode = options.getStrictThreadMode();
     this.observabilityConfig = observabilityConfig;
     this.http1Config = new Http1ServerConfig(options.getHttp1Config());
     this.http2Config = new Http2ServerConfig(options.getHttp2Config());
@@ -138,14 +144,13 @@ public class HttpServerConfig {
   }
 
   /**
-   * Create a default configuration of a server accepting HTTP/1.1 and HTTP/2 protocols.
+   * Create a default configuration of a server accepting HTTP/1.0, HTTP/1.1 and HTTP/2 protocols.
    */
   public HttpServerConfig() {
-    this.versions = EnumSet.of(HttpVersion.HTTP_1_1, HttpVersion.HTTP_2);
+    this.versions = EnumSet.copyOf(DEFAULT_VERSIONS);
     this.formDecoderConfig = null;
     this.queryParamDecoderConfig = null;
     this.handle100ContinueAutomatically = HttpServerOptions.DEFAULT_HANDLE_100_CONTINE_AUTOMATICALLY;
-    this.strictThreadMode = HttpServerOptions.DEFAULT_STRICT_THREAD_MODE_STRICT;
     this.observabilityConfig = null;
     this.http1Config = null;
     this.http2Config = null;
@@ -166,7 +171,6 @@ public class HttpServerConfig {
     this.formDecoderConfig = other.formDecoderConfig != null ? new FormDecoderConfig(other.formDecoderConfig) : null;
     this.queryParamDecoderConfig = other.queryParamDecoderConfig != null ? new QueryParamDecoderConfig(other.queryParamDecoderConfig) : null;
     this.handle100ContinueAutomatically = other.handle100ContinueAutomatically;
-    this.strictThreadMode = other.strictThreadMode;
     this.observabilityConfig = other.observabilityConfig != null ? new ObservabilityConfig(other.observabilityConfig) : null;
     this.http1Config = other.http1Config != null ? new Http1ServerConfig(other.http1Config) : null;
     this.http2Config = other.http2Config != null ? new Http2ServerConfig(other.http2Config) : null;
@@ -412,25 +416,6 @@ public class HttpServerConfig {
    */
   public HttpServerConfig setHandle100ContinueAutomatically(boolean handle100ContinueAutomatically) {
     this.handle100ContinueAutomatically = handle100ContinueAutomatically;
-    return this;
-  }
-
-  /**
-   * @return whether to use the strict thread mode.
-   */
-  public boolean getStrictThreadMode() {
-    return strictThreadMode;
-  }
-
-  /**
-   * Indicates the server that the HTTP request/response interactions will happen exclusively on the expected thread when
-   * the threading model is event-loop.
-   *
-   * @param strictThreadMode whether to use the strict thread mode
-   * @return a reference to this, so the API can be used fluently
-   */
-  public HttpServerConfig setStrictThreadMode(boolean strictThreadMode) {
-    this.strictThreadMode = strictThreadMode;
     return this;
   }
 

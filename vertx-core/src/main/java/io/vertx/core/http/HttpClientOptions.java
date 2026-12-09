@@ -11,9 +11,9 @@
 
 package io.vertx.core.http;
 
+import io.vertx.core.impl.Arguments;
 import io.netty.handler.logging.ByteBufFormat;
 import io.vertx.codegen.annotations.DataObject;
-import io.vertx.codegen.annotations.Unstable;
 import io.vertx.codegen.json.annotations.JsonGen;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.impl.HttpUtils;
@@ -24,6 +24,8 @@ import io.vertx.core.tracing.TracingPolicy;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
+
+import static io.vertx.core.http.HttpHeaders.*;
 
 /**
  * Options describing how an {@link HttpClient} will make connections.
@@ -40,9 +42,14 @@ public class HttpClientOptions extends ClientOptionsBase {
   public static final int DEFAULT_HTTP2_MULTIPLEXING_LIMIT = -1;
 
   /**
-   * The default connection window size for HTTP/2 = -1
+   * The default initial HTTP/2 stream window size = 1 MiB
    */
-  public static final int DEFAULT_HTTP2_CONNECTION_WINDOW_SIZE = -1;
+  public static final int DEFAULT_INITIAL_SETTINGS_INITIAL_WINDOW_SIZE = 1024 * 1024;
+
+  /**
+   * The default connection window size for HTTP/2 = 16 MiB
+   */
+  public static final int DEFAULT_HTTP2_CONNECTION_WINDOW_SIZE = 16 * 1024 * 1024;
 
   /**
    * The default keep alive timeout for HTTP/2 connection can send = 60 seconds
@@ -134,6 +141,11 @@ public class HttpClientOptions extends ClientOptionsBase {
    */
   public static final int DEFAULT_MAX_REDIRECTS = 16;
 
+  /**
+   * Default max redirect buffer size = 4 * 1024 bytes (4KB)
+   */
+  public static final int DEFAULT_MAX_REDIRECT_BUFFERED_SIZE = 4 * 1024;
+
   /*
    * Default force SNI = {@code false}
    */
@@ -165,26 +177,44 @@ public class HttpClientOptions extends ClientOptionsBase {
   public static final boolean DEFAULT_HTTP_2_MULTIPLEX_IMPLEMENTATION = false;
 
   /**
-   * Follow alternative service server advertisements = {@code false}
+   * The default same-origin blocked header list = ({@code cookie}, {@code content-length}, {@code transfer-encoding})
    */
-  public static final boolean DEFAULT_FOLLOW_ALTERNATIVE_SERVICES = false;
+  public static final Set<String> DEFAULT_SAME_ORIGIN_REDIRECT_BLOCKED_HEADERS = Set.of(
+    COOKIE.toString(),
+    CONTENT_LENGTH.toString(),
+    TRANSFER_ENCODING.toString()
+  );
+
+  /**
+   * The default cross-origin blocked header list = ({@code authorization}, {@code cookie}, {@code proxy-authorization},
+   * {@code content-length}, {@code transfer-encoding})
+   */
+  public static final Set<String> DEFAULT_CROSS_ORIGIN_REDIRECT_BLOCKED_HEADERS = Set.of(
+    AUTHORIZATION.toString(),
+    COOKIE.toString(),
+    PROXY_AUTHORIZATION.toString(),
+    CONTENT_LENGTH.toString(),
+    TRANSFER_ENCODING.toString()
+  );
 
   private Http1ClientConfig http1Config;
   private Http2ClientConfig http2Config;
   private boolean verifyHost;
   private boolean decompressionSupported;
+  private boolean validateUri;
   private String defaultHost;
   private int defaultPort;
   private HttpVersion protocolVersion;
   private int maxRedirects;
+  private int maxRedirectBufferedSize;
+  private Set<String> sameOriginRedirectBlockedHeaders;
+  private Set<String> crossOriginRedirectBlockedHeaders;
   private boolean forceSni;
 
   private TracingPolicy tracingPolicy;
 
   private boolean shared;
   private String name;
-
-  private boolean followAlternativeServices;
 
   /**
    * Default constructor
@@ -215,10 +245,14 @@ public class HttpClientOptions extends ClientOptionsBase {
     this.http2Config = new Http2ClientConfig(other.http2Config);
     this.verifyHost = other.isVerifyHost();
     this.decompressionSupported = other.decompressionSupported;
+    this.validateUri = other.validateUri;
     this.defaultHost = other.defaultHost;
     this.defaultPort = other.defaultPort;
     this.protocolVersion = other.protocolVersion;
     this.maxRedirects = other.maxRedirects;
+    this.maxRedirectBufferedSize = other.maxRedirectBufferedSize;
+    this.sameOriginRedirectBlockedHeaders = other.sameOriginRedirectBlockedHeaders != null ? new HashSet<>(other.sameOriginRedirectBlockedHeaders) : null;
+    this.crossOriginRedirectBlockedHeaders = other.crossOriginRedirectBlockedHeaders != null ? new HashSet<>(other.crossOriginRedirectBlockedHeaders) : null;
     this.forceSni = other.forceSni;
     this.tracingPolicy = other.tracingPolicy;
     this.shared = other.shared;
@@ -252,15 +286,16 @@ public class HttpClientOptions extends ClientOptionsBase {
     http2Config = new Http2ClientConfig();
     verifyHost = DEFAULT_VERIFY_HOST;
     decompressionSupported = DEFAULT_DECOMPRESSION_SUPPORTED;
+    validateUri = HttpClientConfig.DEFAULT_VALIDATE_URI;
     defaultHost = DEFAULT_DEFAULT_HOST;
     defaultPort = DEFAULT_DEFAULT_PORT;
     protocolVersion = DEFAULT_PROTOCOL_VERSION;
     maxRedirects = DEFAULT_MAX_REDIRECTS;
+    maxRedirectBufferedSize = DEFAULT_MAX_REDIRECT_BUFFERED_SIZE;
     forceSni = DEFAULT_FORCE_SNI;
     tracingPolicy = DEFAULT_TRACING_POLICY;
     shared = DEFAULT_SHARED;
     name = DEFAULT_NAME;
-    followAlternativeServices = DEFAULT_FOLLOW_ALTERNATIVE_SERVICES;
   }
 
   public Http1ClientConfig getHttp1Config() {
@@ -481,11 +516,12 @@ public class HttpClientOptions extends ClientOptionsBase {
   }
 
   /**
-   * Set the default HTTP/2 connection window size. It overrides the initial window
-   * size set by {@link Http2Settings#getInitialWindowSize}, so the connection window size
-   * is greater than for its streams, in order the data throughput.
+   * Set the default HTTP/2 connection window size. This window is shared by all streams
+   * on the connection and is independent from the per-stream window configured by
+   * {@link Http2Settings#setInitialWindowSize(int)}.
    * <p/>
-   * A value of {@code -1} reuses the initial window size setting.
+   * A value of {@code -1} leaves the connection window size chosen by the HTTP/2 implementation unchanged.
+   * The multiplex implementation can enlarge this window based on the initial stream window size.
    *
    * @param http2ConnectionWindowSize the window size applied to the connection
    * @return a reference to this, so the API can be used fluently
@@ -653,6 +689,26 @@ public class HttpClientOptions extends ClientOptionsBase {
    */
   public HttpClientOptions setVerifyHost(boolean verifyHost) {
     this.verifyHost = verifyHost;
+    return this;
+  }
+
+  /**
+   * Is request URI validation enabled?
+   *
+   * @return {@code true} if enabled
+   */
+  public boolean isValidateUri() {
+    return validateUri;
+  }
+
+  /**
+   * Set whether the client validates request URIs, rejecting URIs that cannot be safely encoded in an HTTP message.
+   *
+   * @param validateUri {@code true} if enabled
+   * @return a reference to this, so the API can be used fluently
+   */
+  public HttpClientOptions setValidateUri(boolean validateUri) {
+    this.validateUri = validateUri;
     return this;
   }
 
@@ -906,6 +962,61 @@ public class HttpClientOptions extends ClientOptionsBase {
   }
 
   /**
+   * @return the maximum size in bytes of the redirect buffer when redirecting QUERY requests
+   */
+  public int getMaxRedirectBufferedSize() {
+    return maxRedirectBufferedSize;
+  }
+
+  /**
+   * Set the maximum size of the redirect buffer in bytes when redirecting QUERY requests.
+   *
+   * @param maxRedirectBufferedSize the maximum buffer size
+   * @return a reference to this, so the API can be used fluently
+   */
+  public HttpClientOptions setMaxRedirectBufferedSize(int maxRedirectBufferedSize) {
+    Arguments.require(maxRedirectBufferedSize >= 0, "Max redirect buffer size must be >= 0");
+    this.maxRedirectBufferedSize = maxRedirectBufferedSize;
+    return this;
+  }
+
+  /**
+   * @return the set of blocked HTTP headers on a same-origin redirection, the default being {@link HttpClientOptions#DEFAULT_SAME_ORIGIN_REDIRECT_BLOCKED_HEADERS}
+   */
+  public Set<String> getSameOriginRedirectBlockedHeaders() {
+    return sameOriginRedirectBlockedHeaders;
+  }
+
+  /**
+   * Update the set of blocked HTTP headers on a same-origin redirection.
+   *
+   * @param sameOriginRedirectBlockedHeaders the new set of headers to block
+   * @return a reference to this, so the API can be used fluently
+   */
+  public HttpClientOptions setSameOriginRedirectBlockedHeaders(Set<String> sameOriginRedirectBlockedHeaders) {
+    this.sameOriginRedirectBlockedHeaders = Objects.requireNonNull(sameOriginRedirectBlockedHeaders);
+    return this;
+  }
+
+  /**
+   * @return the set of blocked HTTP headers on a cross-origin redirection, the default being {@link HttpClientOptions#DEFAULT_CROSS_ORIGIN_REDIRECT_BLOCKED_HEADERS}
+   */
+  public Set<String> getCrossOriginRedirectBlockedHeaders() {
+    return crossOriginRedirectBlockedHeaders;
+  }
+
+  /**
+   * Update the set of blocked HTTP headers on a cross-origin redirection.
+   *
+   * @param crossOriginRedirectBlockedHeaders the new set of headers to block
+   * @return a reference to this, so the API can be used fluently
+   */
+  public HttpClientOptions setCrossOriginRedirectBlockedHeaders(Set<String> crossOriginRedirectBlockedHeaders) {
+    this.crossOriginRedirectBlockedHeaders = Objects.requireNonNull(crossOriginRedirectBlockedHeaders);
+    return this;
+  }
+
+  /**
    * @return whether the client should always use SNI on TLS/SSL connections
    */
   public boolean isForceSni() {
@@ -1029,31 +1140,6 @@ public class HttpClientOptions extends ClientOptionsBase {
   public HttpClientOptions setName(String name) {
     Objects.requireNonNull(name, "Client name cannot be null");
     this.name = name;
-    return this;
-  }
-
-  /**
-   * @return whether the client follows alternative services advertisements
-   */
-  @Unstable
-  public boolean getFollowAlternativeServices() {
-    return followAlternativeServices;
-  }
-
-  /**
-   * <p>Configure whether the client follows alternative services advertisements, the default
-   * setting does not.</p>
-   *
-   * <p>Setting this to true, instructs the client to use most appropriate alternative services advertised by
-   * HTTP servers.</p>
-   *
-   * <p>The client only follows alternative services it can trust for a given origin, in practice this means
-   * this only the {@code https} scheme is supported and alternatives handshake uses the alternative origin.</p>
-   *
-   * @param followAlternativeServices the config value
-   */
-  public HttpClientOptions setFollowAlternativeServices(boolean followAlternativeServices) {
-    this.followAlternativeServices = followAlternativeServices;
     return this;
   }
 }

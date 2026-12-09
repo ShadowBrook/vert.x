@@ -12,25 +12,29 @@
 package io.vertx.core.net.impl;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufHolder;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
 import io.netty.channel.EventLoop;
 import io.netty.util.CharsetUtil;
+import io.netty.util.ReferenceCountUtil;
 import io.netty.util.ReferenceCounted;
 import io.vertx.codegen.annotations.Nullable;
 import io.vertx.core.Future;
 import io.vertx.core.Handler;
-import io.vertx.core.Promise;
 import io.vertx.core.ThreadingModel;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.impl.EventLoopExecutor;
+import io.vertx.core.impl.buffer.VertxByteBufAllocator;
 import io.vertx.core.internal.ContextInternal;
 import io.vertx.core.internal.PromiseInternal;
 import io.vertx.core.internal.buffer.BufferInternal;
 import io.vertx.core.internal.concurrent.InboundMessageQueue;
 import io.vertx.core.internal.net.StreamChannelInternal;
+import io.vertx.core.internal.streams.WritePromise;
+import io.vertx.core.internal.streams.WriteResult;
 import io.vertx.core.streams.impl.InboundBuffer;
 
 import java.io.File;
@@ -85,18 +89,56 @@ public abstract class StreamChannelBase<S extends StreamChannelBase<S>> extends 
           handler.handle(msg);
         }
       }
+      @Override
+      protected Object releaseMessage(Object msg) {
+        if (msg instanceof ByteBufHolder) {
+          ByteBufHolder holder = (ByteBufHolder) msg;
+          try {
+            ByteBuf content = holder.content();
+            ByteBuf copy = VertxByteBufAllocator.DEFAULT.heapBuffer(content.readableBytes());
+            copy.writeBytes(content, content.readerIndex(), content.readableBytes());
+            msg = holder.replace(copy);
+          } finally {
+            holder.release();
+          }
+        } else if (msg instanceof ByteBuf) {
+          ByteBuf content = (ByteBuf) msg;
+          try {
+            ByteBuf copy = VertxByteBufAllocator.DEFAULT.heapBuffer(content.readableBytes());
+            copy.writeBytes(content, content.readerIndex(), content.readableBytes());
+            msg = copy;
+          } finally {
+            content.release();
+          }
+        }
+        return msg;
+      }
     };
   }
 
-  @Override
-  public Future<Void> writeMessage(Object message) {
-    Promise<Void> promise = context.promise();
-    writeToChannel(message, promise);
-    return promise.future();
+  protected final WriteResult writePromise(Object message) {
+    WritePromise messageWrite = new WritePromise(context) {
+      @Override
+      public void write() {
+        unsafeWrite(message, false, this);
+      }
+      @Override
+      public void cancel(Throwable cause) {
+        ReferenceCountUtil.release(message);
+        super.cancel(cause);
+      }
+    };
+    writeToChannel(messageWrite);
+    return messageWrite;
   }
 
   @Override
-  public Future<Void> write(Buffer data) {
+  public WriteResult writeMessage(Object message) {
+    return writePromise(message);
+  }
+
+  @Override
+  public WriteResult write(Buffer data) {
     return writeMessage(((BufferInternal)data).getByteBuf());
   }
 
@@ -247,7 +289,7 @@ public abstract class StreamChannelBase<S extends StreamChannelBase<S>> extends 
   }
 
   @Override
-  public Future<Void> end() {
+  public WriteResult end() {
     return close();
   }
 
@@ -279,9 +321,9 @@ public abstract class StreamChannelBase<S extends StreamChannelBase<S>> extends 
   protected void handleMessage(Object msg) {
     MessageHandler handler = messageHandler();
     if (msg == InboundBuffer.END_SENTINEL) {
-      pending.write(InboundBuffer.END_SENTINEL);
+      pending.add(InboundBuffer.END_SENTINEL);
     } else if (handler.accept(msg)) {
-      pending.write(handler.transform(msg));
+      pending.add(handler.transform(msg));
     } else {
       if (msg instanceof ReferenceCounted) {
         ReferenceCounted refCounter = (ReferenceCounted) msg;
@@ -296,6 +338,12 @@ public abstract class StreamChannelBase<S extends StreamChannelBase<S>> extends 
     if (handler != null) {
       context.emit(handler);
     }
+  }
+
+  @Override
+  protected void handleClosed() {
+    pending.close();
+    super.handleClosed();
   }
 
   @Override

@@ -10,13 +10,18 @@
  */
 package io.vertx.tests.http;
 
+import io.netty.handler.codec.haproxy.HAProxyProtocolException;
+import io.vertx.core.Promise;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpClientRequest;
+import io.vertx.core.http.HttpClientResponse;
 import io.vertx.core.http.HttpMethod;
 import io.vertx.core.http.RequestOptions;
+import io.vertx.core.net.NetClient;
 import io.vertx.core.net.SocketAddress;
 import io.vertx.core.net.impl.HAProxyMessageCompletionHandler;
-import io.vertx.test.http.HttpTestBase;
+import io.vertx.test.core.Checkpoint;
+import io.vertx.test.http.HttpTestBase2;
 import io.vertx.test.proxy.HAProxy;
 import org.junit.Test;
 
@@ -26,26 +31,32 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 import org.assertj.core.api.Assertions;
+
+import static io.vertx.test.core.FutureAssert.assertThat;
+import static org.junit.Assert.*;
 import static org.junit.Assume.assumeTrue;
 
-public abstract class HAProxyTest extends HttpTestBase {
+public abstract class HAProxyTest extends HttpTestBase2 {
 
   @Test
-  public void testHAProxyProtocolIdleTimeout() throws Exception {
+  public void testHAProxyProtocolIdleTimeout(Checkpoint checkpoint) throws Exception {
     HAProxy proxy = new HAProxy(testAddress, Buffer.buffer());
     proxy.start(vertx);
 
-    server.close();
-    server = vertx.createHttpServer(createBaseServerOptions().
-      setProxyProtocolTimeout(2).
-      setUseProxyProtocol(true));
-    server.requestHandler(req -> fail("Should not be called"));
-    startServer(testAddress);
-    vertx.createNetClient().connect(proxy.getPort(), proxy.getHost()).onComplete(res -> {
-      res.result().closeHandler(event -> testComplete());
-    });
     try {
-      await();
+
+      server = vertx.createHttpServer(createBaseServerOptions().
+        setProxyProtocolTimeout(2).
+        setUseProxyProtocol(true));
+      server.requestHandler(req -> fail("Should not be called"));
+      startServer(testAddress);
+      NetClient client = vertx.createNetClient();
+      client
+        .connect(proxy.getPort(), proxy.getHost())
+        .peek(so -> so.closeHandler(event -> checkpoint.succeed()))
+        .await();
+
+      checkpoint.awaitSuccess();
     } finally {
       proxy.stop();
     }
@@ -53,7 +64,6 @@ public abstract class HAProxyTest extends HttpTestBase {
 
   @Test
   public void testHAProxyProtocolIdleTimeoutNotHappened() throws Exception {
-    waitFor(2);
     SocketAddress remote = SocketAddress.inetSocketAddress(56324, "192.168.0.1");
     SocketAddress local = SocketAddress.inetSocketAddress(443, "192.168.0.11");
     Buffer header = HAProxy.createVersion1TCP4ProtocolHeader(remote, local);
@@ -61,21 +71,17 @@ public abstract class HAProxyTest extends HttpTestBase {
     HAProxy proxy = new HAProxy(testAddress, header);
     proxy.start(vertx);
 
-    server.close();
-    server = vertx.createHttpServer(createBaseServerOptions().
-      setProxyProtocolTimeout(100).
-      setProxyProtocolTimeoutUnit(TimeUnit.MILLISECONDS).
-      setUseProxyProtocol(true));
-    server.requestHandler(req -> {
-      req.response().end();
-      complete();
-    });
-    startServer(testAddress);
-    client.request(HttpMethod.GET, proxy.getPort(), proxy.getHost(), DEFAULT_TEST_URI)
-      .compose(HttpClientRequest::send)
-      .onComplete(onSuccess(v -> complete()));
     try {
-      await();
+      server = vertx
+        .createHttpServer(createBaseServerOptions().
+          setProxyProtocolTimeout(100).
+          setProxyProtocolTimeoutUnit(TimeUnit.MILLISECONDS).
+          setUseProxyProtocol(true))
+        .requestHandler(req -> req.response().end());
+      startServer(testAddress);
+      client.request(HttpMethod.GET, proxy.getPort(), proxy.getHost(), DEFAULT_TEST_URI)
+        .compose(HttpClientRequest::send)
+        .await();
     } finally {
       proxy.stop();
     }
@@ -146,36 +152,36 @@ public abstract class HAProxyTest extends HttpTestBase {
      * Have in mind that proxies connectionRemoteAddress is the server request local address and proxies connectionLocalAddress is the
      * server request remote address.
      * */
-    waitFor(2);
     HAProxy proxy = new HAProxy(testAddress, header);
     proxy.start(vertx);
 
-    server.close();
-    server = vertx.createHttpServer(createBaseServerOptions()
-        .setUseProxyProtocol(true))
-      .requestHandler(req -> {
-        assertAddresses(remote == null && testAddress.isInetSocket() ?
-            proxy.getConnectionLocalAddress() :
-            remote,
-          req.remoteAddress());
-        assertAddresses(local == null && testAddress.isInetSocket() ?
-            proxy.getConnectionRemoteAddress() :
-            local,
-          req.localAddress());
-        assertUniqueIdTLV(header, req.connection().proxyProtocolV2HeaderTLVs());
-        req.response().end();
-        complete();
-      });
-    startServer(testAddress);
-
-    client.request(new RequestOptions()
-      .setHost(proxy.getHost())
-      .setPort(proxy.getPort())
-      .setURI(DEFAULT_TEST_URI)).onComplete(onSuccess(req -> {
-      req.send().onComplete(onSuccess(event -> complete()));
-    }));
     try {
-      await();
+      server = vertx.createHttpServer(createBaseServerOptions()
+          .setUseProxyProtocol(true))
+        .requestHandler(req -> {
+          assertAddresses(remote == null && testAddress.isInetSocket() ?
+              proxy.getConnectionLocalAddress() :
+              remote,
+            req.remoteAddress());
+          assertAddresses(local == null && testAddress.isInetSocket() ?
+              proxy.getConnectionRemoteAddress() :
+              local,
+            req.localAddress());
+          assertUniqueIdTLV(header, req.connection().proxyProtocolV2HeaderTLVs());
+          req.response().end();
+        });
+
+      startServer(testAddress);
+
+      client.request(new RequestOptions()
+          .setHost(proxy.getHost())
+          .setPort(proxy.getPort())
+          .setURI(DEFAULT_TEST_URI))
+        .compose(request -> request
+          .send()
+          .compose(HttpClientResponse::end))
+        .await();
+
     } finally {
       proxy.stop();
     }
@@ -207,29 +213,29 @@ public abstract class HAProxyTest extends HttpTestBase {
   }
 
   private void testHAProxyProtocolRejected(Buffer header) throws Exception {
-    waitFor(2);
+
     HAProxy proxy = new HAProxy(testAddress, header);
     proxy.start(vertx);
-    server.close();
 
-    server = vertx.createHttpServer(createBaseServerOptions()
-        .setUseProxyProtocol(true))
-      .exceptionHandler(ex -> {
-        if (ex.equals(HAProxyMessageCompletionHandler.UNSUPPORTED_PROTOCOL_EXCEPTION))
-          complete();
-      })
-      .requestHandler(req -> fail());
-
-    startServer(testAddress);
-    client.request(new RequestOptions()
-        .setPort(proxy.getPort())
-        .setHost(proxy.getHost())
-        .setURI(DEFAULT_TEST_URI))
-      .compose(HttpClientRequest::send)
-      .onComplete(onFailure(req -> complete()));
+    Promise<Throwable> serverFailure = Promise.promise();
 
     try {
-      await();
+      server = vertx.createHttpServer(createBaseServerOptions()
+          .setUseProxyProtocol(true))
+        .exceptionHandler(serverFailure::tryComplete)
+        .requestHandler(req -> fail());
+
+      startServer(testAddress);
+
+      assertThat(client
+        .request(new RequestOptions()
+          .setPort(proxy.getPort())
+          .setHost(proxy.getHost())
+          .setURI(DEFAULT_TEST_URI))
+        .compose(HttpClientRequest::send))
+        .isFailure()
+        .await();
+      assertSame(HAProxyMessageCompletionHandler.UNSUPPORTED_PROTOCOL_EXCEPTION, serverFailure.future().await());
     } finally {
       proxy.stop();
     }
@@ -250,28 +256,34 @@ public abstract class HAProxyTest extends HttpTestBase {
   }
 
   private void testHAProxyProtocolIllegal(Buffer header) throws Exception {
-    waitFor(2);
     HAProxy proxy = new HAProxy(testAddress, header);
     proxy.start(vertx);
     server.close();
 
-    server = vertx.createHttpServer(createBaseServerOptions()
-        .setUseProxyProtocol(true))
-      .exceptionHandler(ex -> {
-        if (ex instanceof io.netty.handler.codec.haproxy.HAProxyProtocolException)
-          complete();
-      })
-      .requestHandler(req -> fail());
+    Promise<Throwable> serverFailure = Promise.promise();
 
-    startServer(testAddress);
-    client.request(new RequestOptions()
-        .setPort(proxy.getPort())
-        .setHost(proxy.getHost())
-        .setURI(DEFAULT_TEST_URI))
-      .compose(HttpClientRequest::send)
-      .onComplete(onFailure(ex -> complete()));
-    await();
-    proxy.stop();
+    try {
+      server = vertx.createHttpServer(createBaseServerOptions()
+          .setUseProxyProtocol(true))
+        .exceptionHandler(serverFailure::tryComplete)
+        .requestHandler(req -> fail());
+
+      startServer(testAddress);
+
+      assertThat(client
+        .request(new RequestOptions()
+          .setPort(proxy.getPort())
+          .setHost(proxy.getHost())
+          .setURI(DEFAULT_TEST_URI))
+        .compose(HttpClientRequest::send))
+        .isFailure()
+        .await();
+      assertThat(serverFailure.future())
+        .asInstanceOf(HAProxyProtocolException.class)
+        .await();
+    } finally {
+      proxy.stop();
+    }
   }
 
   private void assertAddresses(SocketAddress address1, SocketAddress address2) {

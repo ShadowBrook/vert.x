@@ -81,16 +81,6 @@ To handle `h2` requests, TLS must be enabled:
 {@link examples.HttpExamples#configurationOfAnH2Server}
 ----
 
-The rise of quantum computers will make key exchange protocols such as x25519 obsolete as they will be able to "crack" secret keys quickly.
-Vert.x proposes a quantum-safe key exchange protocol, x25519MLKEM768 (official recommendation of NIST) to ensure sessions over TLS are safe against quantum computers.
-
-Hybrid key exchange must be enabled with {@link io.vertx.core.net.SSLOptions#setUseHybridKeyExchangeProtocol(boolean)} and **requires OpenSSL** — it does not work with the JDK SSL engine. You must configure {@link io.vertx.core.net.OpenSSLEngineOptions} and add the following dependencies:
-
-- `io.netty:netty-tcnative-classes` (version managed by the Netty BOM)
-- An OpenSSL provider such as `io.smallrye:smallrye-openssl`
-
-If OpenSSL is not available at runtime, the TLS handshake will fail rather than silently falling back to a non-quantum-safe key exchange.
-
 With plain text (TLS is disabled), the server handles `h2c` requests that wants to upgrade connections presenting an
 HTTP/1.1 upgrade request to HTTP/2. It also accepts direct `h2c` (with prior knowledge) connections beginning with
 the `PRI * HTTP/2.0\r\nSM\r\n` preface.
@@ -102,7 +92,17 @@ WARNING: browsers do not support `h2c`, for serving websites you should use `h2`
 When a server accepts an HTTP/2 connection, it sends to the client its {@link io.vertx.core.http.Http2ServerConfig#getInitialSettings initial settings}. These settings define how the client can use the connection, the default initial settings for a server are:
 
 - {@link io.vertx.core.http.Http2Settings#getMaxConcurrentStreams}: `100` as recommended by the HTTP/2 RFC
+- {@link io.vertx.core.http.Http2Settings#getInitialWindowSize}: `1 MiB`
 - the default HTTP/2 settings values for the remaining settings
+
+HTTP/2 flow control uses two independent receive windows. The initial window size in
+{@link io.vertx.core.http.Http2ServerConfig#getInitialSettings} applies to each stream, while
+{@link io.vertx.core.http.Http2ServerConfig#getConnectionWindowSize} applies to the combined data received by all
+streams on a connection. The connection window defaults to `16 MiB`.
+
+Applications receiving large request bodies, such as large gRPC messages, can tune both values. Larger windows improve
+throughput on connections with significant bandwidth or latency, at the cost of allowing more data to be buffered before
+back-pressure is applied.
 
 === Configuring an HTTP/3 server
 
@@ -687,6 +687,10 @@ Or use {@link io.vertx.core.http.HttpServerResponse#putTrailer}.
 {@link examples.HttpExamples#serverResponsePutTrailer}
 ----
 
+NOTE: accessing {@link io.vertx.core.http.HttpServerResponse#trailers} commits the response to sending trailers when it
+ends: an HTTP/2 or HTTP/3 stream is then ended by a trailers frame instead of the last data frame, even when no trailer
+was added. Only call it when you actually write trailers.
+
 ==== Serving files directly from disk or the classpath
 
 If you were writing a web server, one way to serve a file from disk would be to open it as an {@link io.vertx.core.file.AsyncFile}
@@ -932,6 +936,12 @@ You create an {@link io.vertx.core.http.HttpClient} instance with the default co
 
 By default, the client supports HTTP/1, HTTP/2 in plain text.
 
+IMPORTANT: Keep a reference to the client for as long as you use it. A client that is no longer referenced is
+shut down when it is garbage collected, as if {@link io.vertx.core.http.HttpClient#shutdown()} had been called: new
+requests are refused and connections are closed, which can surface as unexpected `Connection was closed` or
+`Client is closed` failures. Typically you store the client in a field of the verticle or of the component that uses it,
+instead of creating it inline in the code that performs a request.
+
 === Configuring an HTTP client
 
 If you want to configure the client, you create it as follows:
@@ -989,6 +999,13 @@ To perform `h2` requests, TLS must be enabled:
 
 `{@link io.vertx.core.http.Http2ClientConfig}` captures the configuration of HTTP/2 specific aspects.
 
+The HTTP/2 client receive window defaults to `1 MiB` per stream and `16 MiB` for the connection. Applications receiving
+large response bodies can tune the stream window with
+{@link io.vertx.core.http.Http2ClientConfig#getInitialSettings} and the connection window with
+{@link io.vertx.core.http.Http2ClientConfig#setConnectionWindowSize(int)}. Larger windows improve throughput on
+connections with significant bandwidth or latency, at the cost of allowing more data to be buffered before back-pressure
+is applied.
+
 === Configuring an HTTP/3 client
 
 Vert.x supports HTTP/3 over QUIC, we recommend reading the <<quic_client,QUIC client section>>.
@@ -1044,7 +1061,7 @@ You can configure various pool {@link io.vertx.core.http.PoolOptions options} as
 * {@link io.vertx.core.http.PoolOptions options#setHttp1MaxSize} the maximum number of opened per HTTP/1.x server (5 by default)
 * {@link io.vertx.core.http.PoolOptions options#setHttp2MaxSize} the maximum number of opened per HTTP/2 server (1 by default), you *should* not change this value since a single HTTP/2 connection is capable of delivering the same performance level than multiple HTTP/1.x connections
 * {@link io.vertx.core.http.PoolOptions options#setHttp3MaxSize} the maximum number of opened per HTTP/3 server (1 by default), you *should* not change this value since a single HTTP/3 connection is capable of delivering the same performance level than multiple HTTP/1.x connections
-* {@link io.vertx.core.http.PoolOptions options#setCleanerPeriod} the period in milliseconds at which the pool checks expired connections (1 second by default)
+* {@link io.vertx.core.http.PoolOptions options#setRefreshPeriod} the period at which the pool performs its maintenance tasks (100 milliseconds by default): expired connections are closed and expired connection acquisitions are timed out, the period bounds the resolution of the connect timeout
 * {@link io.vertx.core.http.PoolOptions options#setEventLoopSize} sets the number of event loops the pool use
 ** the default value `0` configures the pool to use the event loop of the caller
 ** a positive value configures the pool load balance the creation of connection over a list of event loops determined by the value
@@ -1609,8 +1626,11 @@ Alternatively you can just parse the `Set-Cookie` headers yourself in the respon
 
 The client can be configured to follow HTTP redirections provided by the `Location` response header when the client receives:
 
-* a `301`, `302`, `307` or `308` status code along with an HTTP GET or HEAD method
+* a `301`, `302`, `307` or `308` status code along with an HTTP GET, HEAD, or QUERY method
 * a `303` status code, in addition the directed request perform an HTTP GET method
+
+When redirecting a `QUERY` request, the request body is buffered in memory and resent to the redirected location.
+By default, the maximum size of this buffer is limited to `4KB` (configured via {@link io.vertx.core.http.ClientRedirectConfig#setMaxBufferedSize(int)}). If the body size exceeds this limit, the redirection is not followed.
 
 Here's an example:
 
@@ -1619,12 +1639,30 @@ Here's an example:
 {@link examples.HttpExamples#clientRequestFollowRedirects}
 ----
 
-The maximum redirects is `16` by default and can be changed with {@link io.vertx.core.http.HttpClientConfig#setMaxRedirects(int)}.
+The maximum redirects is `16` by default and can be changed with {@link io.vertx.core.http.ClientRedirectConfig#setMaxRedirects(int)}.
 
 [source,$lang]
 ----
 {@link examples.HttpExamples#configurationOfAnHttpClientRedirects}
 ----
+
+===== Default HTTP redirect policy
+
+By default the following request headers are not propagated to the redirected request:
+
+- same-origin redirect: `cookie`, `content-length`
+- cross-origin policy redirect: `authorization`, `proxy-authorization`, `cookie`, `content-length`
+
+You can configure the default policy configuration
+
+[source,$lang]
+----
+{@link examples.HttpExamples#configurationOfTheDefaultHttpClientRedirectHandler}
+----
+
+NOTE: this policy is applied since 5.1.3 and 4.5.29 releases.
+
+===== Custom HTTP redirect policy
 
 One size does not fit all and the default redirection policy may not be adapted to your needs.
 
@@ -1647,7 +1685,6 @@ The returned request must be unsent so the original request handlers can be sent
 Most of the original request settings will be propagated to the new request:
 
 * request headers, unless if you have set some headers
-* request body unless the returned request uses a `GET` method
 * response handler
 * request exception handler
 * request timeout
@@ -1718,6 +1755,10 @@ WARNING: QUIC clients do not yet support compression
 === Client side load balancing
 
 By default, when the client resolves a hostname to a list of several IP addresses, the client uses the first returned IP address.
+
+NOTE: Vert.x 5.0 resolved the hostname each time the client opened a connection, so connections could end up on different
+addresses depending on the DNS server and the resolver. Since Vert.x 5.1 the hostname is resolved once per endpoint and the
+client uses a single address. Configure a load balancer to spread connections across the resolved addresses.
 
 The http client can be configured to perform client side load balancing instead
 
@@ -2300,23 +2341,27 @@ The {@link io.vertx.core.http.ServerWebSocket} instance enables you to retrieve 
 
 ==== WebSockets on the client
 
-e Vert.x {@link io.vertx.core.http.WebSocketClient} supports WebSockets.
+The Vert.x {@link io.vertx.core.http.WebSocketClient} supports WebSockets.
 
- You can connect a WebSocket to a server using one of the {@link io.vertx.core.http.WebSocketClient#connect} operations.
+You can connect a WebSocket to a server using one of the {@link io.vertx.core.http.WebSocketClient#connect} operations.
 
- The returned future will be completed with an instance of {@link io.vertx.core.http.WebSocket} when the connection has been made:
+The returned future will be completed with an instance of {@link io.vertx.core.http.WebSocket} when the connection has been made:
 [source,$lang]
 ----
 {@link examples.HttpExamples#clientWebSocketConnect}
 ----
 
-en connecting from a non Vert.x thread, you can create a {@link io.vertx.core.http.ClientWebSocket}, configure its handlers and
+IMPORTANT: Like the HTTP client, the WebSocket client is shut down when it is no longer referenced and garbage collected,
+which closes its WebSockets, including those with a handshake in progress. Keep a reference to the client for as long as
+its WebSockets are in use.
+
+When connecting from a non Vert.x thread, you can create a {@link io.vertx.core.http.ClientWebSocket}, configure its handlers and
 then connect to the server:
 
- [source,$lang]
- ----
- {@link examples.HttpExamples#clientWebSocketConfigurationAndConnect}
- ----
+[source,$lang]
+----
+{@link examples.HttpExamples#clientWebSocketConfigurationAndConnect}
+----
 
 By default, the client sets the `origin` header to the server host, e.g http://www.example.com. Some servers will refuse
 such request, you can configure the client to not set this header.
@@ -2407,7 +2452,8 @@ used with binary frames that are no split over multiple frames.
 
 === Using a proxy for HTTP/HTTPS connections
 
-The {@link io.vertx.core.http.HttpClient} supports accessing HTTP/HTTPS URLs via an HTTP proxy (e.g. Squid), a _SOCKS4a_, or a _SOCKS5_ proxy.
+The {@link io.vertx.core.http.HttpClient} supports accessing HTTP/HTTPS URLs via an HTTP proxy (e.g. Squid), an HTTPS proxy
+(an HTTP proxy reached over SSL/TLS), a _SOCKS4a_, or a _SOCKS5_ proxy.
 The `CONNECT` protocol uses HTTP/1.x but can connect to HTTP/1.x and HTTP/2 servers.
 
 Connecting to `h2c` (unencrypted HTTP/2 servers) is likely not supported by http proxies since they will support HTTP/1.1 only.
@@ -2425,6 +2471,11 @@ Here's an example of using an HTTP proxy:
 When the client connects to an HTTP URL, it connects to the proxy server and provides the full URL in the HTTP request, like `GET http://www.somehost.com/path/file.html HTTP/1.1`.
 
 When the client connects to an HTTPS URL, it asks the proxy to create a tunnel to the remote host with the `CONNECT` method.
+
+To connect to the proxy itself over SSL/TLS, set the proxy type to {@link io.vertx.core.net.ProxyType#HTTPS} and configure
+the proxy SSL options with {@link io.vertx.core.net.ProxyOptions#setSslOptions(io.vertx.core.net.ClientSSLOptions)}. The
+proxy SSL options are independent of the target server's SSL options, and hostname verification of the proxy certificate is
+enabled by default.
 
 For a SOCKS5 proxy:
 

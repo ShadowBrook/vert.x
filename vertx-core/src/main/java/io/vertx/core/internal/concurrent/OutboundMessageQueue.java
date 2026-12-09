@@ -12,7 +12,7 @@ import static io.vertx.core.streams.impl.MessagePassingQueue.numberOfUnwritableS
 /**
  * Outbound message queue for event-loop and write stream like structures.
  */
-public class OutboundMessageQueue<M> implements Predicate<M> {
+public class OutboundMessageQueue<M> implements Predicate<M>, MessagePassingQueue.Behavior<M> {
 
   private final EventExecutor consumer;
   private final AtomicInteger numberOfUnwritableSignals = new AtomicInteger();
@@ -31,7 +31,7 @@ public class OutboundMessageQueue<M> implements Predicate<M> {
    */
   public OutboundMessageQueue(EventExecutor consumer) {
     this.consumer = consumer;
-    this.mqp = new MessagePassingQueue.MpSc<>(this);
+    this.mqp = new MessagePassingQueue.MpSc<>(this, this);
   }
 
   /**
@@ -43,12 +43,16 @@ public class OutboundMessageQueue<M> implements Predicate<M> {
    */
   public OutboundMessageQueue(EventExecutor consumer, int lowWaterMark, int highWaterMark) {
     this.consumer = consumer;
-    this.mqp = new MessagePassingQueue.MpSc<>(this, lowWaterMark, highWaterMark);
+    this.mqp = new MessagePassingQueue.MpSc<>(this, this, lowWaterMark, highWaterMark);
   }
 
   @Override
   public boolean test(M msg) {
     throw new UnsupportedOperationException();
+  }
+
+  @Override
+  public void stamp(M element, int depth, int seq) {
   }
 
   /**
@@ -60,26 +64,26 @@ public class OutboundMessageQueue<M> implements Predicate<M> {
   }
 
   /**
-   * Write a {@code message} to the queue.
+   * Add a {@code message} to the queue.
    *
-   * @param message the message to be written
-   * @return whether the writer can continue/stop writing to the queue
+   * @param message the message to be added
+   * @return whether the producer can continue/stop adding to the queue
    */
-  public final boolean write(M message) {
+  public final boolean add(M message) {
     boolean inEventLoop = consumer.inThread();
     int flags;
     if (inEventLoop) {
       if (closed) {
-        handleDispose(message);
+        handleRelease(message);
         return true;
       }
       flags = mqp.add(message);
       if (draining == 0 && (flags & MessagePassingQueue.DRAIN_REQUIRED_MASK) != 0) {
-        flags = drainMessageQueue();
+        drainMessageQueue();
       }
     } else {
       if (eventuallyClosed) {
-        handleDispose(message);
+        handleRelease(message);
         return true;
       }
       flags = mqp.add(message);
@@ -101,18 +105,24 @@ public class OutboundMessageQueue<M> implements Predicate<M> {
    */
   private int drainMessageQueue() {
     draining++;
+    startDraining();
     try {
-      int flags = mqp.drain();
-      overflow |= (flags & MessagePassingQueue.DRAIN_REQUIRED_MASK) != 0;
-      if ((flags & MessagePassingQueue.WRITABLE_MASK) != 0) {
-        handleDrained(numberOfUnwritableSignals(flags));
+      try {
+        int flags = mqp.drain();
+        overflow |= (flags & MessagePassingQueue.DRAIN_REQUIRED_MASK) != 0;
+        if ((flags & MessagePassingQueue.WRITABLE_MASK) != 0) {
+          handleDrained(numberOfUnwritableSignals(flags));
+        }
+        return flags;
+      } finally {
+        draining--;
+        if (draining == 0 && closed) {
+          releaseMessages();
+          handleClose();
+        }
       }
-      return flags;
     } finally {
-      draining--;
-      if (draining == 0 && closed) {
-        releaseMessages();
-      }
+      stopDraining();
     }
   }
 
@@ -121,9 +131,7 @@ public class OutboundMessageQueue<M> implements Predicate<M> {
       return;
     }
     assert(draining == 0);
-    startDraining();
     drainMessageQueue();
-    stopDraining();
   }
 
   /**
@@ -154,6 +162,7 @@ public class OutboundMessageQueue<M> implements Predicate<M> {
       return;
     }
     releaseMessages();
+    handleClose();
   }
 
   private void handleDrained(int numberOfSignals) {
@@ -166,7 +175,7 @@ public class OutboundMessageQueue<M> implements Predicate<M> {
   private void releaseMessages() {
     List<M> messages = mqp.clear();
     for (M elt : messages) {
-      handleDispose(elt);
+      handleRelease(elt);
     }
   }
 
@@ -183,10 +192,16 @@ public class OutboundMessageQueue<M> implements Predicate<M> {
   }
 
   /**
+   * Called after the queue is closed and the last drain has ended, remaining messages have been released.
+   */
+  protected void handleClose() {
+  }
+
+  /**
    * Release a message, this is called when the queue has been closed and message resource cleanup.
    *
    * @param msg the message
    */
-  protected void handleDispose(M msg) {
+  protected void handleRelease(M msg) {
   }
 }

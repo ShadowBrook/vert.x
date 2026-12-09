@@ -107,6 +107,11 @@ public class HttpServerOptionsConverter {
             obj.setHttp2ClearTextEnabled((Boolean)member.getValue());
           }
           break;
+        case "useSemicolonAsQueryParamDelimiter":
+          if (member.getValue() instanceof Boolean) {
+            obj.setUseSemicolonAsQueryParamDelimiter((Boolean)member.getValue());
+          }
+          break;
         case "http2ConnectionWindowSize":
           if (member.getValue() instanceof Number) {
             obj.setHttp2ConnectionWindowSize(((Number)member.getValue()).intValue());
@@ -187,11 +192,6 @@ public class HttpServerOptionsConverter {
             obj.setHttp2MaxSmallContinuationFrames(((Number)member.getValue()).intValue());
           }
           break;
-        case "strictThreadMode":
-          if (member.getValue() instanceof Boolean) {
-            obj.setStrictThreadMode((Boolean)member.getValue());
-          }
-          break;
         case "http2MultiplexImplementation":
           if (member.getValue() instanceof Boolean) {
             obj.setHttp2MultiplexImplementation((Boolean)member.getValue());
@@ -233,6 +233,7 @@ public class HttpServerOptionsConverter {
       json.put("alpnVersions", array);
     }
     json.put("http2ClearTextEnabled", obj.isHttp2ClearTextEnabled());
+    json.put("useSemicolonAsQueryParamDelimiter", obj.isUseSemicolonAsQueryParamDelimiter());
     json.put("http2ConnectionWindowSize", obj.getHttp2ConnectionWindowSize());
     json.put("decompressionSupported", obj.isDecompressionSupported());
     json.put("decoderInitialBufferSize", obj.getDecoderInitialBufferSize());
@@ -255,7 +256,6 @@ public class HttpServerOptionsConverter {
       json.put("http2RstFloodWindowDurationTimeUnit", obj.getHttp2RstFloodWindowDurationTimeUnit().name());
     }
     json.put("http2MaxSmallContinuationFrames", obj.getHttp2MaxSmallContinuationFrames());
-    json.put("strictThreadMode", obj.getStrictThreadMode());
     json.put("http2MultiplexImplementation", obj.getHttp2MultiplexImplementation());
   }
 }

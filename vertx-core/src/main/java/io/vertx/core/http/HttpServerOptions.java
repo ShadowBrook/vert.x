@@ -15,7 +15,6 @@ import io.netty.handler.codec.compression.CompressionOptions;
 import io.netty.handler.logging.ByteBufFormat;
 import io.vertx.codegen.annotations.DataObject;
 import io.vertx.codegen.annotations.GenIgnore;
-import io.vertx.codegen.annotations.Unstable;
 import io.vertx.codegen.json.annotations.JsonGen;
 import io.vertx.core.Handler;
 import io.vertx.core.buffer.Buffer;
@@ -122,9 +121,14 @@ public class HttpServerOptions extends NetServerOptions {
   public static final long DEFAULT_INITIAL_SETTINGS_MAX_CONCURRENT_STREAMS = 100;
 
   /**
-   * The default HTTP/2 connection window size = -1
+   * The default initial HTTP/2 stream window size = 1 MiB
    */
-  public static final int DEFAULT_HTTP2_CONNECTION_WINDOW_SIZE = -1;
+  public static final int DEFAULT_INITIAL_SETTINGS_INITIAL_WINDOW_SIZE = 1024 * 1024;
+
+  /**
+   * The default HTTP/2 connection window size = 16 MiB
+   */
+  public static final int DEFAULT_HTTP2_CONNECTION_WINDOW_SIZE = 16 * 1024 * 1024;
 
   /**
    * Default value of whether decompression is supported = {@code false}
@@ -207,11 +211,6 @@ public class HttpServerOptions extends NetServerOptions {
   public static final int DEFAULT_HTTP2_MAX_SMALL_CONTINUATION_FRAMES = 16;
 
   /**
-   * Strict thread mode = false.
-   */
-  public static final boolean DEFAULT_STRICT_THREAD_MODE_STRICT = false;
-
-  /**
    * Use HTTP/2 multiplex implementation = {@code false}
    */
   public static final boolean DEFAULT_HTTP_2_MULTIPLEX_IMPLEMENTATION = false;
@@ -229,8 +228,8 @@ public class HttpServerOptions extends NetServerOptions {
   private TracingPolicy tracingPolicy;
   private boolean registerWebSocketWriteHandlers;
   private TimeUnit http2RstFloodWindowDurationTimeUnit;
-  private boolean strictThreadMode;
   private boolean http2ClearTextEnabled;
+  private boolean useSemicolonAsQueryParamDelimiter;
 
   /**
    * Default constructor
@@ -261,8 +260,8 @@ public class HttpServerOptions extends NetServerOptions {
     this.tracingPolicy = other.tracingPolicy;
     this.registerWebSocketWriteHandlers = other.registerWebSocketWriteHandlers;
     this.http2RstFloodWindowDurationTimeUnit = other.http2RstFloodWindowDurationTimeUnit;
-    this.strictThreadMode = other.strictThreadMode;
     this.http2ClearTextEnabled = other.http2ClearTextEnabled;
+    this.useSemicolonAsQueryParamDelimiter = other.useSemicolonAsQueryParamDelimiter;
   }
 
   /**
@@ -292,7 +291,7 @@ public class HttpServerOptions extends NetServerOptions {
     maxFormAttributeSize = DEFAULT_MAX_FORM_ATTRIBUTE_SIZE;
     maxFormFields = DEFAULT_MAX_FORM_FIELDS;
     maxFormBufferedBytes = DEFAULT_MAX_FORM_BUFFERED_SIZE;
-    strictThreadMode = DEFAULT_STRICT_THREAD_MODE_STRICT;
+    compressionLevel = DEFAULT_COMPRESSION_LEVEL;
     compression = new CompressionConfig();
     handle100ContinueAutomatically = DEFAULT_HANDLE_100_CONTINE_AUTOMATICALLY;
     http1Config = new Http1ServerConfig();
@@ -303,6 +302,7 @@ public class HttpServerOptions extends NetServerOptions {
     registerWebSocketWriteHandlers = DEFAULT_REGISTER_WEBSOCKET_WRITE_HANDLERS;
     http2RstFloodWindowDurationTimeUnit = DEFAULT_HTTP2_RST_FLOOD_WINDOW_DURATION_TIME_UNIT;
     http2ClearTextEnabled = DEFAULT_HTTP2_CLEAR_TEXT_ENABLED;
+    useSemicolonAsQueryParamDelimiter = QueryParamDecoderConfig.DEFAULT_USE_SEMICOLON_AS_DELIMITER;
   }
 
   /**
@@ -927,6 +927,24 @@ public class HttpServerOptions extends NetServerOptions {
   }
 
   /**
+   * @return whether to use the semicolon char {@code ;} as a delimiter for query string parameters.
+   */
+  public boolean isUseSemicolonAsQueryParamDelimiter() {
+    return useSemicolonAsQueryParamDelimiter;
+  }
+
+  /**
+   * Configure whether to use the semicolon char {@code ;} as a delimiter for query string parameters.
+   *
+   * @param useSemicolonAsDelimiter whether to allow semicolon to be used as a delimiter or it is a an actual parameter name or value
+   * @return a reference to this, so the API can be used fluently
+   */
+  public HttpServerOptions setUseSemicolonAsQueryParamDelimiter(boolean useSemicolonAsDelimiter) {
+    this.useSemicolonAsQueryParamDelimiter = useSemicolonAsDelimiter;
+    return this;
+  }
+
+  /**
    * @return the default HTTP/2 connection window size
    */
   public int getHttp2ConnectionWindowSize() {
@@ -934,11 +952,12 @@ public class HttpServerOptions extends NetServerOptions {
   }
 
   /**
-   * Set the default HTTP/2 connection window size. It overrides the initial window
-   * size set by {@link Http2Settings#getInitialWindowSize}, so the connection window size
-   * is greater than for its streams, in order the data throughput.
+   * Set the default HTTP/2 connection window size. This window is shared by all streams
+   * on the connection and is independent from the per-stream window configured by
+   * {@link Http2Settings#setInitialWindowSize(int)}.
    * <p/>
-   * A value of {@code -1} reuses the initial window size setting.
+   * A value of {@code -1} leaves the connection window size chosen by the HTTP/2 implementation unchanged.
+   * The multiplex implementation can enlarge this window based on the initial stream window size.
    *
    * @param http2ConnectionWindowSize the window size applied to the connection
    * @return a reference to this, so the API can be used fluently
@@ -1300,32 +1319,11 @@ public class HttpServerOptions extends NetServerOptions {
   }
 
   /**
-   * @return whether the strict thread mode is used
+   * @return whether file regions can be used
    */
   @GenIgnore
   public boolean isFileRegionEnabled() {
     return !isCompressionSupported();
-  }
-
-  /**
-   * @return whether to use the strict thread mode.
-   */
-  @Unstable("Experimental")
-  public boolean getStrictThreadMode() {
-    return strictThreadMode;
-  }
-
-  /**
-   * Indicates the server that the HTTP request/response interactions will happen exclusively on the expected thread when
-   * the threading model is event-loop.
-   *
-   * @param strictThreadMode whether to use the strict thread mode
-   * @return a reference to this, so the API can be used fluently
-   */
-  @Unstable("Experimental")
-  public HttpServerOptions setStrictThreadMode(boolean strictThreadMode) {
-    this.strictThreadMode = strictThreadMode;
-    return this;
   }
 
   /**

@@ -1216,6 +1216,7 @@ public class Http2ClientTest extends Http2TestBase {
   private ServerBootstrap createH2Server(BiFunction<Http2ConnectionDecoder, Http2ConnectionEncoder, Http2FrameListener> handler) {
     ServerBootstrap bootstrap = new ServerBootstrap();
     bootstrap.channel(NioServerSocketChannel.class);
+    bootstrap.option(ChannelOption.SO_REUSEADDR, true);
     NioEventLoopGroup eventLoopGroup = new NioEventLoopGroup();
     eventLoopGroups.add(eventLoopGroup);
     bootstrap.group(eventLoopGroup);
@@ -1254,7 +1255,10 @@ public class Http2ClientTest extends Http2TestBase {
   private ServerBootstrap createH2CServer(BiFunction<Http2ConnectionDecoder, Http2ConnectionEncoder, Http2FrameListener> handler, Handler<HttpServerUpgradeHandler.UpgradeEvent> upgradeHandler, boolean upgrade) {
     ServerBootstrap bootstrap = new ServerBootstrap();
     bootstrap.channel(NioServerSocketChannel.class);
-    bootstrap.group(new NioEventLoopGroup());
+    bootstrap.option(ChannelOption.SO_REUSEADDR, true);
+    NioEventLoopGroup eventLoopGroup = new NioEventLoopGroup();
+    eventLoopGroups.add(eventLoopGroup);
+    bootstrap.group(eventLoopGroup);
     bootstrap.childHandler(new ChannelInitializer<Channel>() {
       @Override
       protected void initChannel(Channel ch) throws Exception {
@@ -1856,6 +1860,53 @@ public class Http2ClientTest extends Http2TestBase {
         clientOptions.setDefaultPort(DEFAULT_HTTP_PORT).setUseAlpn(false).setSsl(false).setHttp2ClearTextUpgrade(false));
   }
 
+  @Test
+  public void testClearTextUpgradeRequestBodyAfterServerUpgrade() throws Exception {
+    Promise<Void> received = Promise.promise();
+    server.close();
+    server = vertx.createHttpServer(new HttpServerOptions().setPort(DEFAULT_HTTP_PORT).setHost(DEFAULT_HTTPS_HOST));
+    server.requestHandler(req -> {
+      received.complete();
+      req.body().onComplete(TestUtils.onSuccess(body -> req.response().end(body)));
+    });
+    startServer(testAddress);
+    client.close();
+    client = vertx.createHttpClient(clientOptions.setDefaultPort(DEFAULT_HTTP_PORT).setUseAlpn(false).setSsl(false).setHttp2ClearTextUpgrade(true));
+    HttpClientRequest req = client.request(new RequestOptions(requestOptions).setMethod(HttpMethod.POST)).await();
+    req.setChunked(true);
+    Future<Buffer> body = req.response().compose(HttpClientResponse::body);
+    req.writeHead().await();
+    // The server answers 101 on the request head, let the client receive it before the body is sent
+    received.future().await();
+    Thread.sleep(100);
+    req.end("the-body").await();
+    Assert.assertEquals("the-body", body.await().toString());
+  }
+
+  @Test
+  public void testClearTextUpgradeRequestTrailers() throws Exception {
+    server.close();
+    server = vertx.createHttpServer(new HttpServerOptions().setPort(DEFAULT_HTTP_PORT).setHost(DEFAULT_HTTPS_HOST));
+    server.requestHandler(req -> req.body().onComplete(TestUtils.onSuccess(body -> {
+      req.response().end(body + ":" + req.getTrailer("foo"));
+    })));
+    startServer(testAddress);
+    client.close();
+    client = vertx.createHttpClient(clientOptions.setDefaultPort(DEFAULT_HTTP_PORT).setUseAlpn(false).setSsl(false).setHttp2ClearTextUpgrade(true));
+    for (int i = 0;i < 2;i++) {
+      Buffer body = client.request(new RequestOptions(requestOptions).setMethod(HttpMethod.POST))
+        .compose(req -> req
+          .putTrailer("foo", "foo_value")
+          .send("the-body")
+          .compose(response -> {
+            Assert.assertEquals(HttpVersion.HTTP_2, response.version());
+            return response.body();
+          }))
+        .await();
+      Assert.assertEquals("request " + i, "the-body:foo_value", body.toString());
+    }
+  }
+
   private void testIdleTimeout(HttpServerOptions serverOptions, HttpClientOptions clientOptions) throws Exception {
     waitFor(3);
     server.close();
@@ -2070,6 +2121,41 @@ public class Http2ClientTest extends Http2TestBase {
   }
 
   @Test
+  public void testDefaultFlowControlWindows() throws Exception {
+    waitFor(2);
+    AtomicInteger connectionWindowSizeIncrement = new AtomicInteger();
+    ServerBootstrap bootstrap = createH2Server((decoder, encoder) -> new Http2EventAdapter() {
+      @Override
+      public void onSettingsRead(ChannelHandlerContext ctx, io.netty.handler.codec.http2.Http2Settings settings) throws Http2Exception {
+        vertx.runOnContext(v -> {
+          Assert.assertEquals(
+            Integer.valueOf(HttpClientOptions.DEFAULT_INITIAL_SETTINGS_INITIAL_WINDOW_SIZE),
+            settings.initialWindowSize());
+          complete();
+        });
+      }
+
+      @Override
+      public void onWindowUpdateRead(ChannelHandlerContext ctx, int streamId, int windowSizeIncrement) throws Http2Exception {
+        if (streamId == 0) {
+          int total = connectionWindowSizeIncrement.addAndGet(windowSizeIncrement);
+          vertx.runOnContext(v -> {
+            int expected = HttpClientOptions.DEFAULT_HTTP2_CONNECTION_WINDOW_SIZE -
+              io.vertx.core.http.Http2Settings.DEFAULT_INITIAL_WINDOW_SIZE;
+            Assert.assertTrue(total <= expected);
+            if (total == expected) {
+              complete();
+            }
+          });
+        }
+      }
+    });
+    ChannelFuture s = bootstrap.bind(DEFAULT_HTTPS_HOST, DEFAULT_HTTPS_PORT).sync();
+    client.request(requestOptions).onComplete(TestUtils.onSuccess(HttpClientRequest::send));
+    await();
+  }
+
+  @Test
   public void testConnectionWindowSize() throws Exception {
     ServerBootstrap bootstrap = createH2Server((decoder, encoder) -> new Http2EventAdapter() {
       @Override
@@ -2082,7 +2168,9 @@ public class Http2ClientTest extends Http2TestBase {
     });
     ChannelFuture s = bootstrap.bind(DEFAULT_HTTPS_HOST, DEFAULT_HTTPS_PORT).sync();
     client.close();
-    client = vertx.createHttpClient(new HttpClientOptions(clientOptions).setHttp2ConnectionWindowSize(65535 * 2));
+    client = vertx.createHttpClient(new HttpClientOptions(clientOptions)
+      .setInitialSettings(new io.vertx.core.http.Http2Settings())
+      .setHttp2ConnectionWindowSize(65535 * 2));
     HttpClientRequest request = client.request(requestOptions).await();
     request.send();
     await();
@@ -2102,7 +2190,9 @@ public class Http2ClientTest extends Http2TestBase {
     ChannelFuture s = bootstrap.bind(DEFAULT_HTTPS_HOST, DEFAULT_HTTPS_PORT).sync();
     client.close();
     client = vertx.httpClientBuilder()
-      .with(clientOptions)
+      .with(new HttpClientOptions(clientOptions)
+        .setInitialSettings(new io.vertx.core.http.Http2Settings())
+        .setHttp2ConnectionWindowSize(-1))
       .withConnectHandler(conn -> {
         Assert.assertEquals(65535, conn.getWindowSize());
         conn.setWindowSize(65535 + 10000);
@@ -2182,6 +2272,26 @@ public class Http2ClientTest extends Http2TestBase {
     } finally {
       s.channel().close().sync();
     }
+  }
+
+  @Test
+  public void testStreamPriorityBeforeRequestIsSent() throws Exception {
+    server.requestHandler(req -> {
+      StreamPriority received = req.streamPriority();
+      req.response().end(received.getDependency() + ":" + received.getWeight() + ":" + received.isExclusive());
+    });
+    startServer();
+    StreamPriority streamPriority = new StreamPriority().setDependency(123).setWeight((short)45).setExclusive(true);
+    Buffer body = client.request(requestOptions)
+      .compose(request -> {
+        request.setStreamPriority(streamPriority);
+        Assert.assertEquals(streamPriority, request.getStreamPriority());
+        return request
+          .send()
+          .compose(HttpClientResponse::body);
+      })
+      .await();
+    Assert.assertEquals("123:45:true", body.toString());
   }
 
   @Test

@@ -318,6 +318,13 @@ public class TestUtils {
       } while (multiMap.contains(key));
       multiMap.set(key, TestUtils.randomAlphaString(1 + (int) ((19) * Math.random())));
     }
+    // Sanitize connection headers
+    multiMap.remove("te");
+    multiMap.remove("upgrade");
+    multiMap.remove("connection");
+    multiMap.remove("keep-alive");
+    multiMap.remove("proxy-connection");
+    multiMap.remove("transfer-encoding");
     return multiMap;
   }
 
@@ -621,6 +628,17 @@ public class TestUtils {
 
   public static void assertSameEventLoop(Context expected, Context actual) {
     assertSame(((ContextInternal)expected).nettyEventLoop(), ((ContextInternal)actual).nettyEventLoop());
+  }
+
+  /**
+   * Assert the current thread is the thread of the {@code expected} context and the current context is {@code expected}.
+   */
+  public static void assertOnContext(Context expected) {
+    Context current = Vertx.currentContext();
+    if (!((ContextInternal) expected).inThread() || current != expected) {
+      throw new AssertionError("Expected to be called on " + expected + " but was called on thread "
+        + Thread.currentThread().getName() + " with context " + current);
+    }
   }
 
   public static void assertOnIOContext(Context context) {

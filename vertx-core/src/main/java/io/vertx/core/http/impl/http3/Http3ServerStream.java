@@ -29,7 +29,7 @@ import io.vertx.core.http.impl.headers.HttpRequestHeaders;
 import io.vertx.core.http.impl.headers.HttpResponseHeaders;
 import io.vertx.core.http.impl.observability.ServerStreamObserver;
 import io.vertx.core.internal.ContextInternal;
-import io.vertx.core.internal.quic.QuicStreamInternal;
+import io.vertx.core.internal.net.QuicStreamInternal;
 import io.vertx.core.net.HostAndPort;
 
 /**
@@ -64,7 +64,6 @@ public class Http3ServerStream extends Http3Stream<Http3ServerStream, Http3Serve
         requestHeaders.path(),
         requestHeaders,
         requestHeaders.authority(),
-        null,
         null);
       Handler<HttpRequestHead> handler = headHandler;
       if (handler != null) {
@@ -89,10 +88,11 @@ public class Http3ServerStream extends Http3Stream<Http3ServerStream, Http3Serve
   }
 
   @Override
-  public void routed(String route) {
+  public HttpServerStream routed(String route) {
     if (observer != null) {
       observer.observeRoute(route);
     }
+    return this;
   }
 
   @Override
@@ -101,16 +101,15 @@ public class Http3ServerStream extends Http3Stream<Http3ServerStream, Http3Serve
   }
 
   @Override
-  public Future<Void> writeHead(HttpResponseHead head, Buffer chunk, boolean end) {
+  public Http3ServerStream head(HttpResponseHead head) {
+    if (this.head != null) {
+      throw new IllegalStateException("Head already set");
+    }
     HttpResponseHeaders headers = (HttpResponseHeaders) head.headers;
     headers.status(head.statusCode);
     headers.prepare();
-    return writeHeaders(headers, chunk, end);
-  }
-
-  @Override
-  public Future<Void> writeHeaders(MultiMap headers, boolean end) {
-    return writeHeaders((HttpHeaders) headers, null, end);
+    this.head = headers;
+    return this;
   }
 
   @Override

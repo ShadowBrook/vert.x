@@ -12,6 +12,7 @@ open module io.vertx.core.tests {
   requires junit;
   requires java.management;
   requires java.logging;
+  requires jdk.net;
 
   requires static org.slf4j;
   requires static org.apache.logging.log4j.core;
@@ -39,6 +40,8 @@ open module io.vertx.core.tests {
   requires io.netty.codec.dns;
   requires static io.netty.tcnative.classes.openssl;
   requires jdk.management;
+  requires static com.aayushatharva.brotli4j;
+  requires static org.dnsjava;
 
   provides VerticleFactory with ClasspathVerticleFactory, io.vertx.tests.vertx.AccessEventBusFromInitVerticleFactory;
 

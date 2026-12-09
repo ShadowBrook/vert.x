@@ -72,6 +72,12 @@ public interface HttpHeaders {
   CharSequence ACCEPT_PATCH = HttpHeaderNames.ACCEPT_PATCH;
 
   /**
+   * Accept-Query header name
+   */
+  @GenIgnore(GenIgnore.PERMITTED_TYPE)
+  CharSequence ACCEPT_QUERY = HttpHeaderNames.ACCEPT_QUERY;
+
+  /**
    * Access-Control-Allow-Credentials header name
    */
   @GenIgnore(GenIgnore.PERMITTED_TYPE)
@@ -324,10 +330,22 @@ public interface HttpHeaders {
   CharSequence RETRY_AFTER = HttpHeaderNames.RETRY_AFTER;
 
   /**
+   * Proxy-Connection header name
+   */
+  @GenIgnore(GenIgnore.PERMITTED_TYPE)
+  CharSequence PROXY_CONNECTION = HttpHeaderNames.PROXY_CONNECTION;
+
+  /**
    * Server header name
    */
   @GenIgnore(GenIgnore.PERMITTED_TYPE)
   CharSequence SERVER = HttpHeaderNames.SERVER;
+
+  /**
+   * TE header name
+   */
+  @GenIgnore(GenIgnore.PERMITTED_TYPE)
+  CharSequence TE = HttpHeaderNames.TE;
 
   /**
    * Transfer-Encoding header name

@@ -20,6 +20,7 @@ import org.junit.Test;
 
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
@@ -42,6 +43,25 @@ public class ResourceManagerTest extends VertxTestBase {
 
   static abstract class SyncResource extends ManagedResource {
     public abstract Resource acquire();
+  }
+
+  static class TrackedResource extends ManagedResource {
+    boolean disposed;
+    boolean closed;
+    void retain() {
+      incRefCount();
+    }
+    void release() {
+      decRefCount();
+    }
+    @Override
+    protected void cleanup() {
+      disposed = true;
+    }
+    @Override
+    protected void handleClose() {
+      closed = true;
+    }
   }
 
   @Test
@@ -114,6 +134,70 @@ public class ResourceManagerTest extends VertxTestBase {
     assertSame(expected2, res);
     res = mgr.withResource(TEST_KEY, failer, Function.identity(), extractor);
     assertSame(expected2, res);
+  }
+
+  @Test
+  public void testReplace() {
+    ResourceManager<Object, TrackedResource> mgr = new ResourceManager<>();
+    TrackedResource r1 = new TrackedResource();
+    TrackedResource r2 = new TrackedResource();
+    Function<Object, TrackedResource> failer = key -> {
+      throw new UnsupportedOperationException();
+    };
+    assertSame(r1, mgr.withResource(TEST_KEY, key -> {
+      r1.retain();
+      return r1;
+    }, Function.identity(), (resource, created) -> resource));
+    r2.retain();
+    assertTrue(mgr.replace(TEST_KEY, r1, r2));
+    assertEquals(1, mgr.size());
+    // Disposing the replaced resource does not remove the replacement
+    r1.release();
+    assertTrue(r1.disposed);
+    assertEquals(1, mgr.size());
+    assertSame(r2, mgr.withResource(TEST_KEY, failer, Function.identity(), (resource, created) -> resource));
+    // The replacement cleaner removes it
+    r2.release();
+    assertTrue(r2.disposed);
+    assertEquals(0, mgr.size());
+  }
+
+  @Test
+  public void testReplaceMismatch() {
+    ResourceManager<Object, TrackedResource> mgr = new ResourceManager<>();
+    TrackedResource r1 = new TrackedResource();
+    TrackedResource r2 = new TrackedResource();
+    TrackedResource r3 = new TrackedResource();
+    Function<Object, TrackedResource> failer = key -> {
+      throw new UnsupportedOperationException();
+    };
+    assertSame(r1, mgr.withResource(TEST_KEY, key -> {
+      r1.retain();
+      return r1;
+    }, Function.identity(), (resource, created) -> resource));
+    r3.retain();
+    assertFalse(mgr.replace(TEST_KEY, r2, r3));
+    assertSame(r1, mgr.withResource(TEST_KEY, failer, Function.identity(), (resource, created) -> resource));
+    // Disposing the rejected replacement leaves the mapping intact
+    r3.release();
+    assertTrue(r3.disposed);
+    assertEquals(1, mgr.size());
+  }
+
+  @Test
+  public void testReplaceAfterClose() {
+    ResourceManager<Object, TrackedResource> mgr = new ResourceManager<>();
+    TrackedResource r1 = new TrackedResource();
+    TrackedResource r2 = new TrackedResource();
+    assertSame(r1, mgr.withResource(TEST_KEY, key -> {
+      r1.retain();
+      return r1;
+    }, Function.identity(), (resource, created) -> resource));
+    mgr.close();
+    assertTrue(r1.closed);
+    r2.retain();
+    assertTrue(mgr.replace(TEST_KEY, r1, r2));
+    assertTrue(r2.closed);
   }
 
   @Test
@@ -220,6 +304,124 @@ public class ResourceManagerTest extends VertxTestBase {
     waitUntil(() -> adder.get() != null);
     mgr.close();
     adder.get().run();
+  }
+
+  @Test
+  public void testDisposeAfterFunctionFailure() {
+    AtomicBoolean disposed = new AtomicBoolean();
+    Function<Object, AsyncResource> provider = key -> new AsyncResource() {
+      @Override
+      public Future<Resource> acquire(ContextInternal ctx, long timeout) {
+        throw new UnsupportedOperationException();
+      }
+      @Override
+      protected void cleanup() {
+        disposed.set(true);
+      }
+    };
+    ResourceManager<Object, AsyncResource> mgr = new ResourceManager<>();
+    RuntimeException failure = new RuntimeException();
+    try {
+      mgr.withResourceAsync(TEST_KEY, provider, (resource, created) -> {
+        throw failure;
+      });
+      fail();
+    } catch (RuntimeException e) {
+      assertSame(failure, e);
+    }
+    assertTrue(disposed.get());
+    assertEquals(0, mgr.size());
+  }
+
+  @Test
+  public void testAcquireAfterClose() {
+    ContextInternal ctx = (ContextInternal) vertx.getOrCreateContext();
+    ResourceManager<Object, AsyncResource> mgr = new ResourceManager<>();
+    mgr.close();
+    try {
+      getResource(ctx, mgr, key -> {
+        throw new AssertionError();
+      }, TEST_KEY);
+      fail();
+    } catch (IllegalStateException expected) {
+    }
+  }
+
+  @Test
+  public void testCloseDuringResourceCreation() throws Exception {
+    ContextInternal ctx = (ContextInternal) vertx.getOrCreateContext();
+    CountDownLatch creating = new CountDownLatch(1);
+    CountDownLatch closed = new CountDownLatch(1);
+    AtomicBoolean handleClose = new AtomicBoolean();
+    Function<Object, AsyncResource> provider = key -> {
+      creating.countDown();
+      try {
+        closed.await(100, TimeUnit.MILLISECONDS);
+      } catch (InterruptedException e) {
+        throw new RuntimeException(e);
+      }
+      return new AsyncResource() {
+        @Override
+        public Future<Resource> acquire(ContextInternal ctx1, long timeout) {
+          return ctx1.promise();
+        }
+        @Override
+        protected void handleClose() {
+          handleClose.set(true);
+        }
+      };
+    };
+    ResourceManager<Object, AsyncResource> mgr = new ResourceManager<>();
+    new Thread(() -> {
+      try {
+        creating.await();
+      } catch (InterruptedException e) {
+        return;
+      }
+      mgr.close();
+      closed.countDown();
+    }).start();
+    try {
+      getResource(ctx, mgr, provider, TEST_KEY);
+    } catch (IllegalStateException rejected) {
+      return;
+    }
+    awaitLatch(closed);
+    assertTrue(handleClose.get());
+  }
+
+  @Test
+  public void testCloseDuringShutdown() throws Exception {
+    ContextInternal ctx = (ContextInternal) vertx.getOrCreateContext();
+    CountDownLatch shuttingDown = new CountDownLatch(1);
+    CountDownLatch closed = new CountDownLatch(1);
+    AtomicBoolean handleClose = new AtomicBoolean();
+    Function<Object, AsyncResource> provider = key -> new AsyncResource() {
+      @Override
+      public Future<Resource> acquire(ContextInternal ctx1, long timeout) {
+        return ctx1.promise();
+      }
+      @Override
+      protected void handleShutdown() {
+        shuttingDown.countDown();
+        try {
+          closed.await(100, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+          throw new RuntimeException(e);
+        }
+      }
+      @Override
+      protected void handleClose() {
+        handleClose.set(true);
+      }
+    };
+    ResourceManager<Object, AsyncResource> mgr = new ResourceManager<>();
+    getResource(ctx, mgr, provider, TEST_KEY);
+    new Thread(mgr::shutdown).start();
+    awaitLatch(shuttingDown);
+    mgr.close();
+    closed.countDown();
+    assertTrue(handleClose.get());
   }
 
   @Repeat(times = 20)

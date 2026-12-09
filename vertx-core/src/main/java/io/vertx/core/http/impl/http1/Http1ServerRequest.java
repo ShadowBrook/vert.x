@@ -11,24 +11,29 @@
 
 package io.vertx.core.http.impl.http1;
 
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
 import io.netty.handler.codec.DecoderResult;
 import io.netty.handler.codec.http.HttpHeaders;
 import io.netty.handler.codec.http.*;
-import io.netty.handler.codec.http.multipart.Attribute;
-import io.netty.handler.codec.http.multipart.HttpPostRequestDecoder;
-import io.netty.handler.codec.http.multipart.InterfaceHttpData;
 import io.vertx.core.Future;
 import io.vertx.core.Handler;
 import io.vertx.core.MultiMap;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.impl.*;
+import io.vertx.core.http.impl.form.FormDecoder;
+import io.vertx.core.impl.buffer.VertxByteBufAllocator;
 import io.vertx.core.internal.buffer.BufferInternal;
 import io.vertx.core.http.Cookie;
 import io.vertx.core.http.HttpVersion;
 import io.vertx.core.http.*;
 import io.vertx.core.http.impl.headers.HeadersAdaptor;
+import io.vertx.core.http.impl.headers.Http1xHeaders;
 import io.vertx.core.internal.ContextInternal;
 import io.vertx.core.internal.PromiseInternal;
+import io.vertx.core.http.impl.ContentDecoderHandler;
+import io.vertx.core.internal.http.ContentDecoder;
+import io.vertx.core.internal.http.FlowController;
 import io.vertx.core.net.HostAndPort;
 import io.vertx.core.net.NetSocket;
 import io.vertx.core.net.SocketAddress;
@@ -38,7 +43,6 @@ import io.vertx.core.spi.metrics.HttpServerMetrics;
 import io.vertx.core.spi.tracing.SpanKind;
 import io.vertx.core.spi.tracing.TagExtractor;
 import io.vertx.core.spi.tracing.VertxTracer;
-import io.vertx.core.streams.impl.InboundBuffer;
 
 import java.util.Set;
 
@@ -47,70 +51,99 @@ import static io.vertx.core.spi.metrics.Metrics.METRICS_ENABLED;
 /**
  * @author <a href="http://tfox.org">Tim Fox</a>
  */
-public class Http1ServerRequest extends HttpServerRequestBase implements io.vertx.core.spi.observability.HttpRequest {
+public class Http1ServerRequest extends HttpServerRequestBase implements io.vertx.core.spi.observability.HttpRequest, FlowController {
 
   private static final HostAndPort NULL_HOST_AND_PORT = HostAndPort.create("", -1);
 
+  // Immutable
   private final Http1ServerConnection conn;
   final ContextInternal context;
+  private final HttpRequest request;
 
-  private HttpRequest request;
+  // Event loop
+  boolean reportMetricsFailed;
+  Http1ServerRequest next;
+
+  // Written on the event loop before the request handler is called, read on both threads (happens-before by emit)
+  private Http1ServerResponse response;
+  Object metric;
+  Object trace;
+
+  // Event loop and context thread using double checked locking
+  private volatile InboundMessageQueue<ByteBuf> queue;
+
+  // Context thread
   private io.vertx.core.http.HttpVersion version;
   private io.vertx.core.http.HttpMethod method;
   private HostAndPort authority;
   private String uri;
   private String path;
   private String query;
-
-  // Accessed on event loop
-  Object metric;
-  Object trace;
-  boolean reportMetricsFailed;
-
-  private Http1ServerResponse response;
-
-  // Cache this for performance
   private MultiMap headers;
   private String absoluteURI;
-
   private HttpEventHandler eventHandler;
+  private Throwable failure;
+  private long bytesRead;
   private Handler<HttpServerFileUpload> uploadHandler;
   private MultiMap attributes;
   private boolean expectMultipart;
-  private HttpPostRequestDecoder decoder;
-  private boolean ended;
-  private long bytesRead;
-  private volatile InboundMessageQueue<Object> queue;
+  private FormDecoder formDecoder;
+  private final ContentDecoderHandler contentHandler;
+  private boolean trailersReceived;
+  private MultiMap trailers;
 
   Http1ServerRequest(Http1ServerConnection conn, HttpRequest request, ContextInternal context) {
     super(conn.queryParamDecoder());
     this.conn = conn;
     this.context = context;
     this.request = request;
+    this.contentHandler = new ContentDecoderHandler(context, this);
   }
 
-  private InboundMessageQueue<Object> queue() {
+  private InboundMessageQueue<ByteBuf> queue() {
     return queue(true);
   }
 
-  private InboundMessageQueue<Object> queue(boolean create) {
-    InboundMessageQueue<Object> ref = queue;
+  private InboundMessageQueue<ByteBuf> queue(boolean create) {
+    InboundMessageQueue<ByteBuf> ref = queue;
     if (create && ref == null) {
       synchronized (this) {
         ref = queue;
         if (ref == null) {
           ref = new InboundMessageQueue<>(context.eventLoop(), context.executor()) {
             @Override
-            protected void handleMessage(Object elt) {
-              if (elt == InboundBuffer.END_SENTINEL) {
+            protected void handleMessage(ByteBuf elt) {
+              if (elt == HttpUtils.END_OF_STREAM_2) {
                 onEnd();
               } else {
-                onData((Buffer) elt);
+                try {
+                  onData(elt);
+                } finally {
+                  elt.release();
+                }
+              }
+            }
+            @Override
+            protected ByteBuf releaseMessage(ByteBuf elt) {
+              if (elt == HttpUtils.END_OF_STREAM_2) {
+                return elt;
+              } else {
+                try {
+                  return VertxByteBufAllocator.DEFAULT.heapBuffer(elt.readableBytes()).writeBytes(elt, elt.readerIndex(), elt.readableBytes());
+                } finally {
+                  elt.release();
+                }
+              }
+            }
+            @Override
+            protected void handleRelease(ByteBuf elt) {
+              if (elt != HttpUtils.END_OF_STREAM_2) {
+                elt.release();
               }
             }
             @Override
             protected void handleResume() {
-              conn.doResume();
+              conn.resumeRequest(Http1ServerRequest.this);
             }
             @Override
             protected void handlePause() {
@@ -126,15 +159,13 @@ public class Http1ServerRequest extends HttpServerRequestBase implements io.vert
 
   private HttpEventHandler eventHandler(boolean create) {
     if (eventHandler == null && create) {
-      eventHandler = new HttpEventHandler(context);
+      eventHandler = new HttpEventHandler(context, failure);
     }
     return eventHandler;
   }
 
   public HttpRequest nettyRequest() {
-    synchronized (conn) {
-      return request;
-    }
+    return request;
   }
 
   void handleBegin(boolean keepAlive) {
@@ -147,28 +178,40 @@ public class Http1ServerRequest extends HttpServerRequestBase implements io.vert
     }
   }
 
-  void handleContent(Buffer buffer) {
-    InboundMessageQueue<Object> queue = queue();
-    boolean drain = queue.add(buffer);
-    if (drain) {
-      queue.drain();
+  void handleContent(ByteBuf chunk) {
+    InboundMessageQueue<ByteBuf> queue = queue();
+    queue.add(chunk);
+  }
+
+  void handleTrailers(MultiMap trailers) {
+    context.execute(trailers, this::onTrailers);
+  }
+
+  private void onTrailers(MultiMap trailers) {
+    MultiMap t = this.trailers;
+    if (t != null) {
+      t.setAll(trailers);
+    } else {
+      this.trailers = trailers;
     }
   }
 
   void handleEnd() {
-    InboundMessageQueue<Object> queue = queue(false);
+    InboundMessageQueue<ByteBuf> queue = queue(false);
     if (queue != null) {
+      context.execute(this, Http1ServerRequest::onTrailersReceived);
       handleEnd(queue);
     } else {
       context.execute(this, Http1ServerRequest::onEnd);
     }
   }
 
-  private void handleEnd(InboundMessageQueue<Object> queue) {
-    boolean drain = queue.add(InboundBuffer.END_SENTINEL);
-    if (drain) {
-      queue.drain();
-    }
+  private void onTrailersReceived() {
+    trailersReceived = true;
+  }
+
+  private void handleEnd(InboundMessageQueue<ByteBuf> queue) {
+    queue.add(HttpUtils.END_OF_STREAM_2);
   }
 
   private void check100() {
@@ -188,6 +231,11 @@ public class Http1ServerRequest extends HttpServerRequestBase implements io.vert
   @Override
   public ContextInternal context() {
     return context;
+  }
+
+  @Override
+  public ByteBufAllocator allocator() {
+    return conn.channel().alloc();
   }
 
   @Override
@@ -284,9 +332,7 @@ public class Http1ServerRequest extends HttpServerRequestBase implements io.vert
 
   @Override
   public long bytesRead() {
-    synchronized (conn) {
-      return bytesRead;
-    }
+    return bytesRead;
   }
 
   @Override
@@ -311,58 +357,52 @@ public class Http1ServerRequest extends HttpServerRequestBase implements io.vert
 
   @Override
   public HttpServerRequest handler(Handler<Buffer> handler) {
-    synchronized (conn) {
-      if (handler != null) {
-        checkEnded();
-      }
-      HttpEventHandler eventHandler = eventHandler(handler != null);
-      if (eventHandler != null) {
-        eventHandler.chunkHandler(handler);
-      }
-      return this;
+    if (handler != null) {
+      checkEnded();
     }
+    HttpEventHandler eventHandler = eventHandler(handler != null);
+    if (eventHandler != null) {
+      eventHandler.chunkHandler(handler);
+    }
+    return this;
   }
 
   @Override
   public HttpServerRequest exceptionHandler(Handler<Throwable> handler) {
-    synchronized (conn) {
-      HttpEventHandler eventHandler = eventHandler(handler != null);
-      if (eventHandler != null) {
-        eventHandler.exceptionHandler(handler);
-      }
-      return this;
+    HttpEventHandler eventHandler = eventHandler(handler != null);
+    if (eventHandler != null) {
+      eventHandler.exceptionHandler(handler);
     }
+    return this;
   }
 
   @Override
-  public HttpServerRequest pause() {
+  public Http1ServerRequest pause() {
     queue().pause();
     return this;
   }
 
   @Override
-  public HttpServerRequest fetch(long amount) {
+  public Http1ServerRequest fetch(long amount) {
     queue().fetch(amount);
     return this;
   }
 
   @Override
-  public HttpServerRequest resume() {
+  public Http1ServerRequest resume() {
     return fetch(Long.MAX_VALUE);
   }
 
   @Override
   public HttpServerRequest endHandler(Handler<Void> handler) {
-    synchronized (conn) {
-      if (handler != null) {
-        checkEnded();
-      }
-      HttpEventHandler eventHandler = eventHandler(handler != null);
-      if (eventHandler != null) {
-        eventHandler.endHandler(handler);
-      }
-      return this;
+    if (handler != null) {
+      checkEnded();
     }
+    HttpEventHandler eventHandler = eventHandler(handler != null);
+    if (eventHandler != null) {
+      eventHandler.endHandler(handler);
+    }
+    return this;
   }
 
   @Override
@@ -390,13 +430,11 @@ public class Http1ServerRequest extends HttpServerRequestBase implements io.vert
 
   @Override
   public HttpServerRequest uploadHandler(Handler<HttpServerFileUpload> handler) {
-    synchronized (conn) {
-      if (handler != null) {
-        checkEnded();
-      }
-      uploadHandler = handler;
-      return this;
+    if (handler != null) {
+      checkEnded();
     }
+    uploadHandler = handler;
+    return this;
   }
 
   @Override
@@ -444,7 +482,7 @@ public class Http1ServerRequest extends HttpServerRequestBase implements io.vert
     endHandler(v -> {
       if (!failed[0]) {
         // Handle the request once we have the full body.
-        request = new DefaultFullHttpRequest(
+        FullHttpRequest fullRequest = new DefaultFullHttpRequest(
           request.protocolVersion(),
           request.method(),
           request.uri(),
@@ -452,7 +490,7 @@ public class Http1ServerRequest extends HttpServerRequestBase implements io.vert
           request.headers(),
           EmptyHttpHeaders.INSTANCE
         );
-        conn.createWebSocket(this, promise);
+        conn.createWebSocket(this, fullRequest, promise);
       }
     });
     // In case we were paused
@@ -461,44 +499,44 @@ public class Http1ServerRequest extends HttpServerRequestBase implements io.vert
 
   @Override
   public HttpServerRequest setExpectMultipart(boolean expect) {
-    synchronized (conn) {
-      checkEnded();
-      expectMultipart = expect;
-      if (expect) {
-        if (decoder == null) {
-          String contentType = request.headers().get(HttpHeaderNames.CONTENT_TYPE);
-          if (contentType == null) {
-            throw new IllegalStateException("Request must have a content-type header to decode a multipart request");
-          }
-          if (!HttpUtils.isValidMultipartContentType(contentType)) {
-            throw new IllegalStateException("Request must have a valid content-type header to decode a multipart request");
-          }
-          if (!HttpUtils.isValidMultipartMethod(request.method())) {
-            throw new IllegalStateException("Request method must be one of POST, PUT, PATCH or DELETE to decode a multipart request");
-          }
-          NettyFileUploadDataFactory factory = new NettyFileUploadDataFactory(context, this, () -> uploadHandler);
-          factory.setMaxLimit(conn.maxFormAttributeSize());
-          int maxFields = conn.maxFormFields();
-          int maxBufferedBytes = conn.maxFormBufferedBytes();
-          decoder = new HttpPostRequestDecoder(factory, request, HttpConstants.DEFAULT_CHARSET, maxFields, maxBufferedBytes);
-        }
-      } else {
-        decoder = null;
+    checkEnded();
+    if (expect) {
+      if (formDecoder == null) {
+        FormDecoder decoder = new FormDecoder(context, request, conn.maxFormAttributeSize(), conn.maxFormFields(),
+          conn.maxFormBufferedBytes(), () -> uploadHandler, attributes(), this::onException, chunk -> {}, v -> {});
+        contentDecoder(decoder);
+        formDecoder = decoder;
       }
-      return this;
+    } else if (formDecoder != null) {
+      contentDecoder(null);
+      formDecoder = null;
     }
+    expectMultipart = expect;
+    return this;
   }
 
   @Override
-  public synchronized boolean isExpectMultipart() {
+  public boolean isExpectMultipart() {
     return expectMultipart;
   }
 
   @Override
   public boolean isEnded() {
-    synchronized (conn) {
-      return ended;
+    return response.requestEnded;
+  }
+
+  @Override
+  public String getTrailer(String trailerName) {
+    MultiMap t = trailers;
+    return t != null ? t.get(trailerName) : null;
+  }
+
+  @Override
+  public MultiMap trailers() {
+    if (trailers == null) {
+      trailers = Http1xHeaders.caseInsensitive();
     }
+    return trailers;
   }
 
   @Override
@@ -507,59 +545,47 @@ public class Http1ServerRequest extends HttpServerRequestBase implements io.vert
   }
 
   @Override
-  public HttpConnection connection() {
+  public HttpServerConnection connection() {
     return conn;
   }
 
   @Override
-  public synchronized Future<Buffer> body() {
+  public Future<Buffer> body() {
     checkEnded();
     return eventHandler(true).body();
   }
 
   @Override
-  public synchronized Future<Void> end() {
+  public Future<Void> end() {
     checkEnded();
     return eventHandler(true).end();
   }
 
-  private void onData(Buffer data) {
-    HttpEventHandler handler;
-    synchronized (conn) {
-      bytesRead += data.length();
-      if (decoder != null) {
-        try {
-          decoder.offer(new DefaultHttpContent(((BufferInternal)data).getByteBuf()));
-        } catch (HttpPostRequestDecoder.ErrorDataDecoderException |
-                 HttpPostRequestDecoder.TooLongFormFieldException |
-                 HttpPostRequestDecoder.TooManyFormFieldsException e) {
-          decoder.destroy();
-          decoder = null;
-          handleException(e);
-        }
-      }
-      handler = eventHandler;
-    }
+  private void onData(ByteBuf chunk) {
+    int index = chunk.readerIndex();
+    int length = chunk.readableBytes();
+    bytesRead += length;
+    contentHandler.handle(chunk);
+    HttpEventHandler handler = eventHandler;
     if (handler != null) {
-      eventHandler.handleChunk(data);
+      handler.handleChunk(BufferInternal.buffer(VertxByteBufAllocator.DEFAULT.heapBuffer(length).writeBytes(chunk, index, length)));
     }
   }
 
   private void onEnd() {
+    trailersReceived = true;
     if (METRICS_ENABLED) {
       reportRequestComplete();
     }
-    HttpEventHandler handler;
-    synchronized (conn) {
-      if (decoder != null) {
-        endDecode();
-      }
-      ended = true;
-      handler = eventHandler;
-    }
+    contentHandler.handleEnd();
+    response.requestEnded = true;
     // If there have been uploads then we let the last one call the end handler once any fileuploads are complete
+    HttpEventHandler handler = eventHandler;
     if (handler != null) {
       handler.handleEnd();
+    }
+    if (response.trailersSent) {
+      response.tryClose();
     }
   }
 
@@ -567,8 +593,12 @@ public class Http1ServerRequest extends HttpServerRequestBase implements io.vert
     HttpServerMetrics metrics = conn.httpMetrics;
     if (metrics != null) {
       metrics.requestEnd(metric, this, bytesRead);
-      conn.flushBytesRead();
     }
+  }
+
+  @Override
+  public <T> Future<T> contentDecoder(ContentDecoder<T> decoder) {
+    return contentHandler.replace(decoder);
   }
 
   private void reportRequestBegin() {
@@ -582,61 +612,50 @@ public class Http1ServerRequest extends HttpServerRequestBase implements io.vert
     }
   }
 
-  private void endDecode() {
-    try {
-      decoder.offer(LastHttpContent.EMPTY_LAST_CONTENT);
-      while (decoder.hasNext()) {
-        InterfaceHttpData data = decoder.next();
-        if (data instanceof Attribute) {
-          Attribute attr = (Attribute) data;
-          try {
-            attributes().add(attr.getName(), attr.getValue());
-          } catch (Exception e) {
-            // Will never happen, anyway handle it somehow just in case
-            handleException(e);
-          } finally {
-            attr.release();
-          }
-        }
-      }
-    } catch (HttpPostRequestDecoder.ErrorDataDecoderException |
-             HttpPostRequestDecoder.TooLongFormFieldException |
-             HttpPostRequestDecoder.TooManyFormFieldsException e) {
-      handleException(e);
-    }  catch (HttpPostRequestDecoder.EndOfDataDecoderException e) {
-      // ignore this as it is expected
-    } finally {
-      decoder.destroy();
-      decoder = null;
-    }
+  void handleException(Throwable t) {
+    context.execute(t, this::onException);
   }
 
-  void handleException(Throwable t) {
+  void handleClosed() {
+    InboundMessageQueue<ByteBuf> queue = queue(false);
+    if (queue != null) {
+      queue.closeProducer();
+    }
+    context.execute(this, Http1ServerRequest::onClosed);
+  }
+
+  void onException(Throwable t) {
     HttpEventHandler handler = null;
     Http1ServerResponse resp = null;
-    InterfaceHttpData upload = null;
-    synchronized (conn) {
-      if (!isEnded()) {
-        handler = eventHandler;
-        if (decoder != null) {
-          upload = decoder.currentPartialHttpData();
-        }
+    if (!isEnded()) {
+      handler = eventHandler;
+      if (handler == null && failure == null) {
+        failure = t;
       }
-      if (!response.ended()) {
-        if (METRICS_ENABLED) {
-          reportRequestReset(t);
-        }
-        resp = response;
+    }
+    if (!response.ended()) {
+      if (METRICS_ENABLED) {
+        reportRequestReset(t);
       }
+      resp = response;
     }
     if (resp != null) {
-      resp.handleException(t);
-    }
-    if (upload instanceof NettyFileUpload) {
-      ((NettyFileUpload) upload).handleException(t);
+      resp.onException(t);
     }
     if (handler != null) {
       handler.handleException(t);
+    }
+  }
+
+  void onClosed() {
+    InboundMessageQueue<ByteBuf> queue = queue(false);
+    if (queue != null) {
+      queue.closeConsumer();
+    }
+    onException(HttpUtils.CONNECTION_CLOSED_EXCEPTION);
+    response.tryClose();
+    if (!trailersReceived) {
+      contentHandler.handleClose(HttpUtils.CONNECTION_CLOSED_EXCEPTION);
     }
   }
 

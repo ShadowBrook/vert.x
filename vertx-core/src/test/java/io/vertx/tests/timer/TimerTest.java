@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2011-2019 Contributors to the Eclipse Foundation
+ * Copyright (c) 2011-2026 Contributors to the Eclipse Foundation
  *
  * This program and the accompanying materials are made available under the
  * terms of the Eclipse Public License 2.0 which is available at
@@ -22,13 +22,16 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.lang.ref.WeakReference;
+import java.util.Queue;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -105,13 +108,13 @@ public class TimerTest extends VertxTestBase2 {
 
   private void periodic(Checkpoint checkpoint, PeriodicArg delay, BiFunction<PeriodicArg, Handler<Long>, Long> abc) {
     final int numFires = 10;
-    final AtomicLong id = new AtomicLong(-1);
+    final AtomicLong firedId = new AtomicLong(-1);
     long now = System.nanoTime();
-    id.set(abc.apply(delay, new Handler<>() {
+    long returnedId = abc.apply(delay, new Handler<>() {
       int count;
       public void handle(Long timerID) {
         Assertions.assertThat(System.nanoTime() - now).isGreaterThanOrEqualTo(TimeUnit.MILLISECONDS.toNanos(delay.initialDelay + count * delay.delay));
-        Assert.assertEquals(id.get(), timerID.longValue());
+        Assert.assertTrue(firedId.compareAndSet(count == 0 ? -1 : timerID, timerID));
         count++;
         if (count == numFires) {
           vertx.cancelTimer(timerID);
@@ -121,23 +124,24 @@ public class TimerTest extends VertxTestBase2 {
           Assert.fail("Fired too many times");
         }
       }
-    }));
+    });
+    checkpoint.awaitSuccess();
+    Assert.assertEquals(returnedId, firedId.get());
   }
 
   private void timer(Checkpoint checkpoint, long delay) {
-    final AtomicLong id = new AtomicLong(-1);
-    id.set(vertx.setTimer(delay, new Handler<Long>() {
-      int count;
+    final AtomicLong firedId = new AtomicLong(-1);
+    long returnedId = vertx.setTimer(delay, new Handler<>() {
       boolean fired;
       public void handle(Long timerID) {
         Assert.assertFalse(fired);
         fired = true;
-        Assert.assertEquals(id.get(), timerID.longValue());
-        Assert.assertEquals(0, count);
-        count++;
+        Assert.assertTrue(firedId.compareAndSet(-1, timerID));
         setEndTimer(checkpoint);
       }
-    }));
+    });
+    checkpoint.awaitSuccess();
+    Assert.assertEquals(returnedId, firedId.get());
   }
 
   private void setEndTimer(Checkpoint checkpoint) {
@@ -148,12 +152,21 @@ public class TimerTest extends VertxTestBase2 {
 
   @Test
   public void testCancelTimerWhenScheduledOnWorker(Checkpoint checkpoint) {
+    testCancelWhenScheduledOnWorker(checkpoint, handler -> vertx.setTimer(100, handler));
+  }
+
+  @Test
+  public void testCancelPeriodicWhenScheduledOnWorker(Checkpoint checkpoint) {
+    testCancelWhenScheduledOnWorker(checkpoint, handler -> vertx.setPeriodic(100, handler));
+  }
+
+  private void testCancelWhenScheduledOnWorker(Checkpoint checkpoint, Function<Handler<Long>, Long> f) {
     AtomicBoolean executed = new AtomicBoolean();
     vertx.deployVerticle(new AbstractVerticle() {
       @Override
       public void start() throws Exception {
         vertx.runOnContext(v -> {
-          long id = vertx.setTimer(100, id_ -> {
+          long id = f.apply(id_ -> {
             executed.set(true);
           });
           try {
@@ -205,34 +218,69 @@ public class TimerTest extends VertxTestBase2 {
         fired.set(true);
       });
       Thread.sleep(5);
-      boolean res = vertx.cancelTimer(timerId);
-      if (res && fired.get()) {
-        throw new AssertionError("It failed " + i);
+      if (vertx.cancelTimer(timerId)) {
+        Assert.assertFalse("Iteration " + i, fired.get());
+      } else {
+        Assert.assertTrue("Iteration " + i, TestUtils.waitUntil(fired::get, 10_000));
       }
     }
   }
 
   @Test
-  public void testUndeployCancelTimer(Checkpoint checkpoint) {
-    testUndeployCancellation(checkpoint, () -> vertx.setTimer(1000, id -> {}));
+  public void testUndeployCancelTimer() {
+    testUndeployCancellation(() -> vertx.setTimer(1000, id -> {}));
   }
 
   @Test
-  public void testUndeployCancelPeriodic(Checkpoint checkpoint) {
-    testUndeployCancellation(checkpoint, () -> vertx.setPeriodic(1000, id -> {}));
+  public void testUndeployCancelPeriodic() {
+    testUndeployCancellation(() -> vertx.setPeriodic(1000, id -> {}));
   }
 
-  private void testUndeployCancellation(Checkpoint checkpoint, Supplier<Long> f) {
+  private void testUndeployCancellation(Supplier<Long> f) {
     AtomicLong timer = new AtomicLong();
-    vertx.deployVerticle(new AbstractVerticle() {
+    vertx
+      .deployVerticle(new AbstractVerticle() {
+        @Override
+        public void start() {
+          timer.set(f.get());
+        }
+      })
+      .compose(deployment -> vertx.undeploy(deployment))
+      .await();
+    Assert.assertFalse(vertx.cancelTimer(timer.get()));
+  }
+
+  @Repeat(times = 20)
+  @Test
+  public void testUndeployRaceWithTimerCreation() throws Exception {
+    AtomicReference<ContextInternal> ctx = new AtomicReference<>();
+    String deployment = vertx.deployVerticle(new AbstractVerticle() {
       @Override
       public void start() {
-        timer.set(f.get());
+        ctx.set((ContextInternal) context);
       }
-    }).compose(deployment -> vertx.undeploy(deployment)).onComplete(TestUtils.onSuccess(v -> {
-      Assert.assertFalse(vertx.cancelTimer(timer.get()));
-      checkpoint.succeed();
-    }));
+    }).await();
+    AtomicBoolean stop = new AtomicBoolean();
+    Queue<Long> timers = new ConcurrentLinkedQueue<>();
+    Thread[] threads = new Thread[4];
+    for (int i = 0;i < threads.length;i++) {
+      threads[i] = new Thread(() -> {
+        while (!stop.get()) {
+          timers.add(((VertxImpl) vertx).scheduleTimeout(ctx.get(), false, 10_000, TimeUnit.MILLISECONDS, true, id -> {}));
+        }
+      });
+      threads[i].start();
+    }
+    Thread.sleep(5);
+    vertx.undeploy(deployment).await();
+    Thread.sleep(5);
+    stop.set(true);
+    for (Thread thread : threads) {
+      thread.join();
+    }
+    for (long timer : timers) {
+      Assert.assertFalse(vertx.cancelTimer(timer));
+    }
   }
 
   @Test
@@ -329,25 +377,20 @@ public class TimerTest extends VertxTestBase2 {
         ((ContextInternal)context).setTimer(1000, id -> {
           checkpoint1.succeed();
         });
-        context.runOnContext(v -> {
-          vertx.undeploy(context.deploymentID()).onComplete(TestUtils.onSuccess(ar -> {
-            ((ContextInternal)context).setTimer(1, id -> {
-              checkpoint2.succeed();
-            });
-          }));
-        });
+        context.runOnContext(v -> vertx
+          .undeploy(context.deploymentID())
+          .compose(ar -> ((ContextInternal)context).timer(1))
+          .onComplete(checkpoint2));
       }
     });
   }
 
   @Test
-  public void testTimerFire(Checkpoint checkpoint) {
+  public void testTimerFire() {
     long now = System.nanoTime();
     Timer timer = vertx.timer(1, TimeUnit.SECONDS);
-    timer.onComplete(TestUtils.onSuccess(v -> {
-      Assert.assertTrue(System.nanoTime() - now >= TimeUnit.SECONDS.toNanos(1));
-      checkpoint.succeed();
-    }));
+    timer.await();
+    Assert.assertTrue(System.nanoTime() - now >= TimeUnit.SECONDS.toNanos(1));
   }
 
   @Test
@@ -358,10 +401,9 @@ public class TimerTest extends VertxTestBase2 {
       ContextInternal ctx = (ContextInternal) vertx.getOrCreateContext();
       ref2.set(ctx);
       Timer timer = vertx.timer(10, TimeUnit.MILLISECONDS);
-      timer.onComplete(TestUtils.onSuccess(v -> {
-        ref1.set((ContextInternal)Vertx.currentContext());
-        checkpoint.succeed();
-      }));
+      timer
+        .peek(v -> ref1.set((ContextInternal)Vertx.currentContext()))
+        .onComplete(checkpoint);
     }).start();
     checkpoint.awaitSuccess();
     Assert.assertNotNull(ref1.get());
@@ -375,10 +417,9 @@ public class TimerTest extends VertxTestBase2 {
       ContextInternal context = ((VertxInternal) vertx).createEventLoopContext();
       Assert.assertNotSame(context, current);
       Timer timer = context.timer(10, TimeUnit.MILLISECONDS);
-      timer.onComplete(TestUtils.onSuccess(v2 -> {
-        Assert.assertSame(context, Vertx.currentContext());
-        checkpoint.succeed();
-      }));
+      timer
+        .peek(v2 -> Assert.assertSame(context, Vertx.currentContext()))
+        .onComplete(checkpoint);
     });
   }
 

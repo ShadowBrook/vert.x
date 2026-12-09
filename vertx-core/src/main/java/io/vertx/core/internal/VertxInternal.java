@@ -11,9 +11,10 @@
 
 package io.vertx.core.internal;
 
-
 import io.netty.channel.EventLoopGroup;
 import io.vertx.core.*;
+import io.vertx.core.Closeable;
+import io.vertx.core.internal.eventbus.EventBusInternal;
 import io.vertx.core.http.impl.HttpClientBuilderInternal;
 import io.vertx.core.impl.*;
 import io.vertx.core.internal.deployment.DeploymentManager;
@@ -21,7 +22,6 @@ import io.vertx.core.internal.resolver.NameResolver;
 import io.vertx.core.internal.threadchecker.BlockedThreadChecker;
 import io.vertx.core.net.NetServerOptions;
 import io.vertx.core.internal.net.NetServerInternal;
-import io.vertx.core.net.impl.ServerID;
 import io.vertx.core.spi.context.storage.ContextLocal;
 import io.vertx.core.spi.transport.Transport;
 import io.vertx.core.spi.cluster.ClusterManager;
@@ -31,11 +31,10 @@ import io.vertx.core.spi.tracing.VertxTracer;
 
 import java.lang.ref.Cleaner;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * This interface provides services for vert.x core internal use only
@@ -55,9 +54,10 @@ public interface VertxInternal extends Vertx {
   }
 
   /**
-   * Create a promise and pass it to the {@code handler}, and then returns this future's promise. The {@code handler}
-   * is responsible for completing the promise, if the {@code handler} throws an exception, the promise is attempted
-   * to be failed with this exception.
+   * Create a promise and pass it to the {@code handler} executed on the current or a new context (see
+   * {@link ContextInternal#future(Handler)}), and then returns this future's promise. The {@code handler} is responsible
+   * for completing the promise, if the {@code handler} throws an exception, the promise is attempted to be failed with
+   * this exception.
    *
    * @param handler the handler completing the promise
    * @return the future of the created promise
@@ -130,15 +130,43 @@ public interface VertxInternal extends Vertx {
 
   WorkerPool internalWorkerPool();
 
-  Map<ServerID, NetServerInternal> sharedTcpServers();
-
   VertxMetrics metrics();
 
   Transport transport();
 
   Cleaner cleaner();
 
-  <C> C createSharedResource(String resourceKey, String resourceName, CloseFuture closeFuture, Function<CloseFuture, C> supplier);
+  /**
+   * Register the {@code resource} against the current context or this vertx instance. When the owner closes,
+   * the {@code resource} is cascade closed.
+   *
+   * @param resource the actual resource
+   * @return the new resource to use or {@code null} when the resource could not be registered, e.g. on a vertx close
+   */
+  default <R extends io.vertx.core.internal.Closeable> CloseableResource<R> registerResource(R resource) {
+    return registerResource(CloseableResource.of(resource));
+  }
+
+  /**
+   * Register the {@code resource} against the current context or this vertx instance. When the owner closes,
+   * the {@code resource} is cascade closed.
+   *
+   * @param resource the actual resource
+   * @return the new resource to use or {@code null} when the resource could not be registered, e.g. on a vertx close
+   */
+  <R> CloseableResource<R> registerResource(CloseableResource<R> resource);
+
+  /**
+   * Create a shared resource using the resource {@code factory} identified by {@code resourceKey} and {@code resourceName}.
+   * The first registration creates the resource and keeps a reference on it. Subsequent registrations with the same key and
+   * name reuses it. The shared resource is reference counted and disposed when all resource returned by this method are closed.
+   *
+   * @param resourceKey the resource key
+   * @param resourceName the resource name
+   * @param factory the resource factory
+   * @return the shared resource
+   */
+  <R extends io.vertx.core.internal.Closeable> CloseableResource<R> createSharedResource(String resourceKey, String resourceName, Supplier<R> factory);
 
   HttpClientBuilderInternal httpClientBuilder();
 
@@ -195,7 +223,7 @@ public interface VertxInternal extends Vertx {
   @Override
   WorkerExecutorInternal createSharedWorkerExecutor(String name, int poolSize, long maxExecuteTime, TimeUnit maxExecuteTimeUnit);
 
-  WorkerPool createSharedWorkerPool(String name, int poolSize, long maxExecuteTime, TimeUnit maxExecuteTimeUnit);
+  CloseableResource<WorkerPool> createSharedWorkerPool(String name, int poolSize, long maxExecuteTime, TimeUnit maxExecuteTimeUnit);
 
   WorkerPool wrapWorkerPool(ExecutorService executor);
 
@@ -203,6 +231,8 @@ public interface VertxInternal extends Vertx {
     ContextInternal context = getOrCreateContext();
     return context.executeBlockingInternal(blockingCodeHandler);
   }
+
+  EventBusInternal eventBus();
 
   /**
    * @return the cluster manager

@@ -30,15 +30,12 @@ public interface PoolConnector<C> {
   Future<ConnectResult<C>> connect(ContextInternal context, Listener listener);
 
   /**
-   * Checks whether the connection is still valid.
+   * Close a connection evicted by the pool.
    *
-   * <p> The pool calls this method when it checks the validity of a connection. Any connection
-   * will be evicted from the pool.
-   *
-   * @param connection the connection to check
-   * @return whether the connection is valid or not
+   * @param connection the connection to close
    */
-  boolean isValid(C connection);
+  default void close(C connection) {
+  }
 
   /**
    * The contract by which the back-end can signal the pool of connection events.
@@ -58,6 +55,15 @@ public interface PoolConnector<C> {
      * @param concurrency the concurrency
      */
     void onConcurrencyChange(long concurrency);
+
+    /**
+     * Signals the connection kind changed to the {@code kind} value, e.g. after a clear-text
+     * upgrade resolution: the pool adjusts the connection capacity accordingly.
+     *
+     * @param kind the connection kind, an index in the max size array the pool is constructed with
+     */
+    default void onKindChange(int kind) {
+    }
 
   }
 }

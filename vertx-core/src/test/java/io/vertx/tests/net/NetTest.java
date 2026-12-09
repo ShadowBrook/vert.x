@@ -30,16 +30,19 @@ import io.vertx.core.eventbus.Message;
 import io.vertx.core.eventbus.MessageConsumer;
 import io.vertx.core.http.*;
 import io.vertx.core.impl.Utils;
+import io.vertx.core.impl.transports.IoUringTransport;
 import io.vertx.core.internal.ContextInternal;
 import io.vertx.core.internal.VertxInternal;
 import io.vertx.core.internal.buffer.BufferInternal;
 import io.vertx.core.internal.net.NetClientInternal;
 import io.vertx.core.internal.net.NetSocketInternal;
+import io.vertx.core.internal.streams.WriteResult;
 import io.vertx.core.internal.tls.SslContextProvider;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import io.vertx.core.net.*;
 import io.vertx.core.net.impl.HAProxyMessageCompletionHandler;
+import io.vertx.core.net.impl.VertxConnection;
 import io.vertx.core.net.impl.VertxHandler;
 import io.vertx.core.net.impl.tcp.CleanableNetClient;
 import io.vertx.core.internal.net.NetServerInternal;
@@ -47,6 +50,9 @@ import io.vertx.core.net.impl.tcp.NetServerImpl;
 import io.vertx.core.spi.tls.SslContextFactory;
 import io.vertx.core.transport.Transport;
 import io.vertx.test.core.*;
+import io.vertx.test.fakedns.DnsRecord;
+import io.vertx.test.fakedns.DnsServer;
+import io.vertx.test.fakedns.WithDnsServer;
 import io.vertx.test.proxy.*;
 import io.vertx.test.tls.Cert;
 import io.vertx.test.tls.Trust;
@@ -72,6 +78,7 @@ import java.util.function.Function;
 import java.util.function.LongPredicate;
 import java.util.function.Supplier;
 
+import static io.vertx.test.core.FutureAssert.assertThat;
 import static io.vertx.test.core.TestUtils.*;
 import static io.vertx.test.core.VertxTestBase.ENABLED_CIPHER_SUITES;
 import static io.vertx.test.core.VertxTestBase.TRANSPORT;
@@ -88,6 +95,9 @@ import static org.junit.Assume.assumeTrue;
  */
 @RunWith(VertxRunner.class)
 public class NetTest {
+
+  @Rule
+  public final DnsServer dnsServer = new DnsServer();
 
   public static class Provider implements VertxProvider {
 
@@ -156,18 +166,18 @@ public class NetTest {
 
   @Test
   public void testEndHandlerCalledAfterAllEmissions() {
+    Assume.assumeFalse("Intermittent failure with io_uring, see https://github.com/netty/netty/issues/17049", TRANSPORT == Transport.IO_URING);
     Buffer  buffer = TestUtils.randomBuffer(1024 * 1024);
-    server = vertx.createNetServer().connectHandler(so -> {
+    server = vertx.createNetServer().connectHandler(so -> so.handler(trigger -> {
       so.end(buffer);
       so.close();
-    });
+    }));
     server.listen(1234).await();
     NetClient client = vertx.createNetClient();
     AtomicInteger received = new AtomicInteger();
     AtomicInteger ended = new AtomicInteger();
-    client.connect(1234, "localhost").onComplete(ar -> {
-      if (ar.succeeded()) {
-        NetSocket socket = ar.result();
+    client.connect(1234, "localhost")
+      .compose(socket -> {
         socket.handler(buf -> {
           int amount = received.addAndGet(buf.length());
           assertEquals(0, ended.get());
@@ -179,10 +189,11 @@ public class NetTest {
         socket.endHandler(v -> {
           assertEquals(0, ended.getAndIncrement());
         });
-      }
-    });
-    assertWaitUntil(() -> received.get() == buffer.length());
-    assertWaitUntil(() -> ended.get() > 0);
+        return socket.write("ping");
+      })
+      .await();
+    assertWaitUntil(() -> received.get() == buffer.length(), 20_000);
+    assertWaitUntil(() -> ended.get() > 0, 20_000);
   }
 
   @Test
@@ -890,14 +901,10 @@ public class NetTest {
 
   @Test
   public void testWriteHandlerSuccess() throws Exception {
-    CompletableFuture<Void> close = new CompletableFuture<>();
     AtomicReference<NetSocket> serverSocket = new AtomicReference<>();
     server.connectHandler(socket -> {
       serverSocket.set(socket);
       socket.pause();
-      close.thenAccept(v -> {
-        socket.resume();
-      });
     });
     startServer();
     NetSocket so = client.connect(testAddress).await();
@@ -919,11 +926,7 @@ public class NetTest {
     writeUntilFull(so);
     Future<Void> res = so.write(Buffer.buffer("lost buffer"));
     serverSocket.get().close();
-    try {
-      res.await();
-      fail();
-    } catch (Exception expected) {
-    }
+    assertThat(res).isFailure().await();
   }
 
   private void writeUntilFull(NetSocket so) throws Exception {
@@ -962,7 +965,7 @@ public class NetTest {
     testEcho(checkpoint, sock -> sock.write(sent, encoding), buff -> assertEquals(buffSent, buff), buffSent.length());
   }
 
-  void testEcho(Checkpoint checkpoint, Consumer<NetSocket> writer, Consumer<Buffer> dataChecker, int length) {
+  void testEcho(Checkpoint checkpoint, Function<NetSocket, Future<Void>> writer, Consumer<Buffer> dataChecker, int length) {
     startEchoServer(testAddress);
     NetSocket sock = client.connect(testAddress).await();
     Buffer buff = Buffer.buffer();
@@ -976,7 +979,7 @@ public class NetTest {
         fail("Too many bytes received");
       }
     });
-    writer.accept(sock);
+    writer.apply(sock).await();
   }
 
   void startEchoServer(SocketAddress address) {
@@ -1002,21 +1005,13 @@ public class NetTest {
   public void testConnectInvalidPort() {
     assertIllegalArgumentException(() -> client.connect(-1, "localhost"));
     assertIllegalArgumentException(() -> client.connect(65536, "localhost"));
-    try {
-      client.connect(9998, "localhost").await();
-      fail();
-    } catch (Exception ignore) {
-    }
+    assertThat(client.connect(9998, "localhost")).isFailure().await();
   }
 
   @Test
   public void testConnectInvalidHost() {
     assertNullPointerException(() -> client.connect(80, null));
-    try {
-      client.connect(1234, "127.0.0.2").await();
-      fail();
-    } catch (Exception ignore) {
-    }
+    assertThat(client.connect(1234, "127.0.0.2")).isFailure().await();
   }
 
 //  @Ignore("Now they share the same TCP server port")
@@ -1042,15 +1037,11 @@ public class NetTest {
   @Test
   public void testListenInvalidHost() {
     server = vertx.createNetServer(new NetServerOptions().setPort(1234).setHost("uhqwduhqwudhqwuidhqwiudhqwudqwiuhd"));
-    try {
-      server
-        .connectHandler(netSocket -> {
-      })
-        .listen()
-        .await();
-      fail();
-    } catch (Exception ignore) {
-    }
+    server.connectHandler(netSocket -> {
+    });
+    assertThat(server.listen())
+      .isFailure()
+      .await();
   }
 
   @Test
@@ -1058,8 +1049,15 @@ public class NetTest {
     server = vertx.createNetServer(new NetServerOptions().setPort(0));
     NetServer s = server.connectHandler((netSocket) -> {
     }).listen().await();
-    assertTrue(server.actualPort() > 1024);
+    int port = server.actualPort();
+    assertTrue(port > 1024);
     assertEquals(server, s);
+    s.close().await();
+    server = vertx
+      .createNetServer(new NetServerOptions().setPort(port))
+      .connectHandler(socket -> {
+    });
+    server.listen().await();
   }
 
   @Test
@@ -1167,7 +1165,7 @@ public class NetTest {
       assertEquals("Hello World", buff.toString());
       checkpoint.succeed();
     });
-    so.write("Hello World");
+    so.write("Hello World").await();
   }
 
   @Test
@@ -1236,7 +1234,7 @@ public class NetTest {
       .consumer("client_resume", m -> sock.resume());
     sock.closeHandler(v -> reg.unregister());
     sock.handler(buf -> {});
-    sock.write("go");
+    sock.write("go").await();
   }
 
   @Test
@@ -1271,11 +1269,7 @@ public class NetTest {
     Assume.assumeFalse(Utils.isWindows());
     client = vertx.createNetClient(new NetClientOptions().setReconnectAttempts(100).setReconnectInterval(10));
 
-    try {
-      client.connect(testAddress).await();
-      fail();
-    } catch (Exception ignore) {
-    }
+    assertThat(client.connect(testAddress)).isFailure().await();
   }
 
   @Test
@@ -1386,8 +1380,11 @@ public class NetTest {
     server.connectHandler(serverHandler);
     startServer(testAddress);
 
-    NetSocket sock = client.connect(testAddress).await();
-    clientHandler.handle(sock);
+    client.connect(testAddress)
+      .peek(sock -> {
+        clientHandler.handle(sock);
+      })
+      .await();
   }
 
   @Test
@@ -1915,11 +1912,18 @@ public class NetTest {
 
     void run(boolean shouldPass) {
       int passes = 1;
-      if (!shouldPass) {
+      if (!shouldPass || startTLS) {
         passes += 1;
       }
       CountDownLatch latch = checkpoint.asLatch(passes);
-      Future<String> bind = vertx.deployVerticle(new AbstractVerticle() {
+      Completable<Object> pass = (value, err) -> {
+        if (err == null) {
+          latch.countDown();
+        } else {
+          checkpoint.fail(err);
+        }
+      };
+      vertx.deployVerticle(new AbstractVerticle() {
         @Override
         public void start(Promise<Void> startPromise) {
           Consumer<NetSocket> certificateChainChecker = socket -> {
@@ -1955,20 +1959,21 @@ public class NetTest {
                   indicatedServerName = socket.indicatedServerName();
                   assertFalse(socket.isSsl());
                   Context ctx = Vertx.currentContext();
-                  Handler<AsyncResult<Void>> handler;
+                  Future<Void> upgrade = socket.upgradeToSsl(buff);
                   if (shouldPass) {
-                    handler = TestUtils.onSuccess(v -> {
-                      assertSame(ctx, Vertx.currentContext());
-                      certificateChainChecker.accept(socket);
-                      assertTrue(socket.isSsl());
-                    });
+                    upgrade
+                      .peek(v -> {
+                        assertSame(ctx, Vertx.currentContext());
+                        certificateChainChecker.accept(socket);
+                        assertTrue(socket.isSsl());
+                      })
+                      .onComplete(pass);
                   } else {
-                    handler = TestUtils.onFailure(err -> {
-                      assertSame(ctx, Vertx.currentContext());
-                      latch.countDown();
-                    });
+                    assertThat(upgrade)
+                      .isFailure()
+                      .peek(err -> assertSame(ctx, Vertx.currentContext()))
+                      .onComplete(pass);
                   }
-                  socket.upgradeToSsl(buff).onComplete(handler);
                 } else {
                   assertTrue(socket.isSsl());
                   socket.write(buff);
@@ -1985,28 +1990,28 @@ public class NetTest {
             .<Void>mapEmpty()
             .onComplete(startPromise);
         }
-      });
-      bind.onComplete(TestUtils.onSuccess(ar -> {
-        NetClientOptions clientOptions = new NetClientOptions();
-        if (!startTLS) {
-          clientOptions.setSsl(true);
-        }
-        if (clientTrustAll) {
-          clientOptions.setTrustAll(true);
-        }
-        clientOptions.setEnabledSecureTransportProtocols(clientVersions);
-        clientOptions.setHostnameVerificationAlgorithm("");
-        clientOptions.setTrustOptions(clientTrust.get());
-        clientOptions.setKeyCertOptions(clientCert.get());
-        for (String suite: enabledCipherSuites) {
-          clientOptions.addEnabledCipherSuite(suite);
-        }
-        client = vertx.createNetClient(clientOptions);
-        Future<NetSocket> socketFuture = client.connect(connectAddress, serverName);
-        String tls1_3 = "TLSv1.3";
-        boolean clientAuthDeferred = clientVersions.contains(tls1_3) && serverVersions.contains(tls1_3);
-        if (shouldPass || startTLS) {
-          Future<Void> f = socketFuture.compose(socket -> {
+      }).await();
+      NetClientOptions clientOptions = new NetClientOptions();
+      if (!startTLS) {
+        clientOptions.setSsl(true);
+      }
+      if (clientTrustAll) {
+        clientOptions.setTrustAll(true);
+      }
+      clientOptions.setEnabledSecureTransportProtocols(clientVersions);
+      clientOptions.setHostnameVerificationAlgorithm("");
+      clientOptions.setTrustOptions(clientTrust.get());
+      clientOptions.setKeyCertOptions(clientCert.get());
+      for (String suite: enabledCipherSuites) {
+        clientOptions.addEnabledCipherSuite(suite);
+      }
+      client = vertx.createNetClient(clientOptions);
+      Future<NetSocket> socketFuture = client.connect(connectAddress, serverName);
+      String tls1_3 = "TLSv1.3";
+      boolean clientAuthDeferred = clientVersions.contains(tls1_3) && serverVersions.contains(tls1_3);
+      if (shouldPass || startTLS) {
+        socketFuture
+          .compose(socket -> {
             Promise<Void> result = Promise.promise();
             final int numChunks = 100;
             final int chunkSize = 100;
@@ -2044,19 +2049,26 @@ public class NetTest {
                   fut = socket.upgradeToSsl();
                 }
                 if (shouldPass) {
-                  fut.onSuccess(v -> {
-                    assertTrue(socket.isSsl());
-                    try {
-                      clientPeerCert = socket.peerCertificates().get(0);
-                    } catch (SSLPeerUnverifiedException ignore) {
-                    }
-                    // Now send the rest
-                    for (int i = 1; i < numChunks; i++) {
-                      socket.write(toSend.get(i));
-                    }
-                  });
+                  fut
+                    .compose(v -> {
+                      assertTrue(socket.isSsl());
+                      try {
+                        clientPeerCert = socket.peerCertificates().get(0);
+                      } catch (SSLPeerUnverifiedException ignore) {
+                      }
+                      // Now send the rest
+                      List<Future<Void>> writes = new ArrayList<>();
+                      for (int i = 1; i < numChunks; i++) {
+                        writes.add(socket.write(toSend.get(i)));
+                      }
+                      return Future.all(writes);
+                    })
+                    .onFailure(result::tryFail);
                 } else {
-                  fut.onFailure(v -> result.complete());
+                  assertThat(fut)
+                    .isFailure()
+                    .<Void>mapEmpty()
+                    .onComplete(result);
                 }
               } else {
                 assertTrue(socket.isSsl());
@@ -2065,28 +2077,104 @@ public class NetTest {
 
             //Now send some data
             int numToSend = startTLS ? 1 : numChunks;
+            List<Future<Void>> writes = new ArrayList<>();
             for (int i = 0; i < numToSend; i++) {
-              socket.write(toSend.get(i));
+              writes.add(socket.write(toSend.get(i)));
             }
 
-            return result.future();
-          });
-
-          f.onComplete(TestUtils.onSuccess(v -> latch.countDown()));
+            return Future
+              .all(writes)
+              .compose(v -> result.future());
+          })
+          .onComplete(pass);
+      } else {
+        if (clientAuthDeferred) {
+          socketFuture
+            .map(socket -> socket.exceptionHandler(err -> latch.countDown()))
+            .onFailure(checkpoint::fail);
         } else {
-          if (clientAuthDeferred) {
-            socketFuture.onComplete(TestUtils.onSuccess(socket -> {
-              socket.exceptionHandler(err -> {
-                latch.countDown();
-              });
-            }));
-          } else {
-            socketFuture.onComplete(TestUtils.onFailure(v -> latch.countDown()));
-          }
+          assertThat(socketFuture)
+            .isFailure()
+            .onComplete(pass);
         }
-      }));
+      }
       checkpoint.awaitSuccess();
     }
+  }
+
+  @Test
+  public void testDirectTlsUpgrade(Checkpoint checkpoint1, Checkpoint checkpoint2) throws Exception {
+    server.connectHandler(socket -> {
+      socket
+        .upgradeToSsl(new ServerSSLOptions().setKeyCertOptions(Cert.SERVER_JKS.get()))
+        .peek(v1 -> {
+          socket.handler(socket::write);
+          socket.endHandler(v2 -> socket.end());
+        })
+        .onComplete(checkpoint2);
+    });
+    server.listen(1234, "localhost").await();
+    NetSocket socket = client.connect(new ConnectOptions()
+      .setPort(1234)
+      .setHost("localhost")
+      .setSsl(true)
+      .setSslOptions(new ClientSSLOptions()
+      .setHostnameVerificationAlgorithm("")
+      .setTrustAll(true))).await();
+    socket.handler(chunk -> {
+      assertEquals("test", chunk.toString());
+      socket.end();
+    });
+    socket.endHandler(v -> checkpoint1.succeed());
+    socket.write("test").await();
+  }
+
+  @WithDnsServer(records = {@DnsRecord(name = "example.com")})
+  @Test
+  public void testDirectTlsUpgradeFailureResumeReading(Checkpoint checkpoint1, Checkpoint checkpoint2) throws Exception {
+    server = vertx.createNetServer(new NetServerOptions()
+      .setSsl(true)
+      .setKeyCertOptions(Cert.SERVER_JKS.get())
+    ).connectHandler(so -> {
+      fail();
+    });
+    server.listen(1234, "localhost").await();
+    client
+      .connect(new ConnectOptions()
+        .setPort(1234)
+        .setHost("example.com")
+        .setSslOptions(new ClientSSLOptions()
+          .setHostnameVerificationAlgorithm("HTTPS")
+          .setTrustAll(true)))
+      .peek(socket -> {
+        NetSocketInternal soi = (NetSocketInternal) socket;
+        ChannelPipeline pipeline = soi
+          .channelHandlerContext()
+          .pipeline();
+        Object expectedMsg = new Object();
+        AtomicBoolean closed = new AtomicBoolean();
+        pipeline.addBefore("handler", "test", new ChannelDuplexHandler() {
+          @Override
+          public void handlerAdded(ChannelHandlerContext ctx) throws Exception {
+            assertThat(soi.upgradeToSsl())
+              .isFailure()
+              .peek(err -> {
+                assertFalse(closed.get());
+                ctx.fireChannelRead(expectedMsg);
+              })
+              .verify(checkpoint2);
+          }
+        });
+        soi.closeHandler(v -> {
+          closed.set(true);
+        });
+        soi.messageHandler(msg -> {
+          if (msg == expectedMsg) {
+            checkpoint1.succeed();
+          }
+        });
+      })
+      .await();
   }
 
   public static class NativeVertxProvider implements VertxProvider {
@@ -2119,27 +2207,33 @@ public class NetTest {
       NetServer server = vx
         .createNetServer()
         .connectHandler(so -> {
-          so.end(Buffer.buffer(sockAddress.path()));
+          so.handler(chunk -> {
+            so.handler(null);
+            so.end(Buffer.buffer(sockAddress.path()));
+          });
         });
       startServer(sockAddress, server);
       addresses.add(sockAddress);
     }
     client = vx.createNetClient();
+    List<Future<Void>> futures = new ArrayList<>();
     for (int i = 0;i < len;i++) {
       for (int j = 0;j < len;j++) {
         SocketAddress sockAddress = addresses.get(i);
-        client
+        futures.add(client
           .connect(sockAddress)
-          .onComplete(onSuccess(so -> {
+          .compose(so -> {
             Buffer received = Buffer.buffer();
             so.handler(received::appendBuffer);
-            so.closeHandler(v -> {
-              assertEquals(received.toString(), sockAddress.path());
+            so.endHandler(v -> {
+              assertEquals(sockAddress.path(), received.toString());
               latch.countDown();
             });
+            return so.write("test");
           }));
       }
     }
+    Future.all(futures).await();
   }
 
   @Test
@@ -2172,7 +2266,7 @@ public class NetTest {
         .setSslOptions(sslOptions.copy().setApplicationLayerProtocols(List.of(protocol)))
         .setPort(1234)
       ).await();
-      connection.end(Buffer.buffer(protocol));
+      connection.end(Buffer.buffer(protocol)).await();
     }
     checkpoint.awaitSuccess();
   }
@@ -2188,7 +2282,7 @@ public class NetTest {
     int numServers = Math.max(2, VertxOptions.DEFAULT_EVENT_LOOP_POOL_SIZE / 2- 1);
     int numConnections = numServers * (domainSocket ? 10 : 20);
 
-    List<NetServer> servers = new ArrayList<>();
+    List<NetServer> servers = Collections.synchronizedList(new ArrayList<>());
     Set<NetServer> connectedServers = ConcurrentHashMap.newKeySet();
     Set<Thread> threads = ConcurrentHashMap.newKeySet();
 
@@ -2260,6 +2354,27 @@ public class NetTest {
   }
 
   @Test
+  public void testSharedServerShutdownRemovesFromEventLoopGroup() throws Exception {
+    int numServers = 3;
+    List<NetServerInternal> servers = new ArrayList<>();
+    Set<Integer> accepted = Collections.synchronizedSet(new HashSet<>());
+    for (int i = 0;i < numServers;i++) {
+      int idx = i;
+      NetServer server = vertx.createNetServer().connectHandler(so -> {
+        accepted.add(idx);
+      });
+      startServer(server);
+      servers.add((NetServerInternal) server);
+    }
+    servers.get(1).close().await();
+    for (int i = 0;i < 10;i++) {
+      NetSocket so = client.connect(testAddress).await();
+      so.close().await();
+    }
+    assertEquals(Set.of(0, 2), accepted);
+  }
+
+  @Test
   public void testWriteHandlerIdNullByDefault(Checkpoint checkpoint1, Checkpoint checkpoint2) throws Exception {
     Buffer hello = Buffer.buffer("hello");
     Buffer bye = Buffer.buffer("bye");
@@ -2279,13 +2394,14 @@ public class NetTest {
         assertEquals(bye, data);
         checkpoint2.succeed();
       })
-      .write(hello);
+      .write(hello)
+      .await();
   }
 
   @Test
   // This tests using NetSocket.writeHandlerID (on the server side)
   // Send some data and make sure it is fanned out to all connections
-  public void testFanout() throws Exception {
+  public void testFanout(Checkpoint checkpoint) throws Exception {
     int numConnections = 10;
     Set<String> connections = ConcurrentHashMap.newKeySet();
     server = vertx.createNetServer(new NetServerOptions().setRegisterWriteHandler(true));
@@ -2293,13 +2409,14 @@ public class NetTest {
       connections.add(socket.writeHandlerID());
     });
     startServer();
-    CountDownLatch receivedLatch = new CountDownLatch(numConnections);
+    CountDownLatch receivedLatch = checkpoint.asLatch(numConnections);
     for (int i = 0; i < numConnections; i++) {
       NetSocket socket = client.connect(testAddress).await();
       socket.handler(data -> {
         receivedLatch.countDown();
       });
     }
+    assertWaitUntil(() -> connections.size() == numConnections);
     for (String actorID : connections) {
       vertx.eventBus().publish(actorID, Buffer.buffer("some data"));
     }
@@ -2348,8 +2465,9 @@ public class NetTest {
     }).listen(testAddress).await();
     NetSocket socket = client.connect(testAddress).await();
     Buffer buff = Buffer.buffer("foo");
-    socket.write(buff);
-    socket.write(buff);
+    Future
+      .all(socket.write(buff), socket.write(buff))
+      .await();
   }
 
   @Test
@@ -2394,7 +2512,68 @@ public class NetTest {
         checkpoint.succeed();
       }
     });
-    sock.write("foo");
+    sock.write("foo").await();
+  }
+
+  @Test
+  public void testSendFileAfterTlsUpgrade(Checkpoint sent, Checkpoint received) throws Exception {
+    File dir = testFolder.newFolder();
+    int size = 64 * 1024;
+    String content = randomAlphaString(size);
+    File f = setupFile(dir.toString(), "upgraded.dat", content);
+    server.connectHandler(socket -> {
+      socket
+        .upgradeToSsl(new ServerSSLOptions().setKeyCertOptions(Cert.SERVER_JKS.get()))
+        .map(v -> socket.handler(ping -> socket
+          .sendFile(f.getAbsolutePath())
+          .onComplete(sent)))
+        .onFailure(sent::fail);
+    });
+    server.listen(1234, "localhost").await();
+    NetSocket socket = client.connect(new ConnectOptions()
+      .setPort(1234)
+      .setHost("localhost")
+      .setSsl(true)
+      .setSslOptions(new ClientSSLOptions()
+        .setHostnameVerificationAlgorithm("")
+        .setTrustAll(true))).await();
+    Buffer body = Buffer.buffer();
+    socket.handler(buff -> {
+      body.appendBuffer(buff);
+      if (body.length() == size) {
+        assertEquals(content, body.toString());
+        received.succeed();
+      }
+    });
+    // The server sends the file when it gets this, so that the handler above is set before any data is written
+    socket.write("ping").await();
+  }
+
+  @Test
+  public void testSendFileFromClientAfterTlsUpgrade(Checkpoint received) throws Exception {
+    File dir = testFolder.newFolder();
+    int size = 64 * 1024;
+    String content = randomAlphaString(size);
+    File f = setupFile(dir.toString(), "upgraded-client.dat", content);
+    Buffer body = Buffer.buffer();
+    server.connectHandler(socket -> {
+      // The handler is set before the upgrade, so that no data can be missed when the handshake completes
+      socket.handler(buff -> {
+        body.appendBuffer(buff);
+        if (body.length() == size) {
+          assertEquals(content, body.toString());
+          received.succeed();
+        }
+      });
+      socket.upgradeToSsl(new ServerSSLOptions().setKeyCertOptions(Cert.SERVER_JKS.get()))
+        .onFailure(received::fail);
+    });
+    server.listen(1234, "localhost").await();
+    NetSocket socket = client.connect(1234, "localhost").await();
+    socket.upgradeToSsl(new ClientSSLOptions()
+      .setHostnameVerificationAlgorithm("")
+      .setTrustAll(true)).await();
+    socket.sendFile(f.getAbsolutePath()).await();
   }
 
   @Test
@@ -2407,12 +2586,10 @@ public class NetTest {
     });
     startServer(testAddress);
     NetSocket socket = client.connect(testAddress).await();
-    try {
-      socket.sendFile(fDir.getAbsolutePath()).await();
-      fail();
-    } catch (Exception err) {
-      assertEquals(FileNotFoundException.class, err.getClass());
-    }
+    Throwable err = assertThat(socket.sendFile(fDir.getAbsolutePath()))
+      .isFailure()
+      .await();
+    assertEquals(FileNotFoundException.class, err.getClass());
   }
 
   @Test
@@ -2442,9 +2619,9 @@ public class NetTest {
   }
 
   @Test
-  public void testListenWithNoHandler() {
+  public void testListenWithNoHandler() throws Exception {
     try {
-      server.listen(testAddress);
+      server.listen(testAddress).await(20, TimeUnit.SECONDS);
       fail("Should throw exception");
     } catch (IllegalStateException e) {
       // OK
@@ -2498,7 +2675,7 @@ public class NetTest {
     server.listen(testAddress).await();
     NetSocket socket = client.connect(testAddress).await();
     socket.handler(v -> checkpoint.succeed());
-    socket.write("hello");
+    socket.write("hello").await();
   }
 
   @Test
@@ -2548,10 +2725,10 @@ public class NetTest {
   }
 
   private void testInVerticle(Checkpoint checkpoint, boolean worker) throws Exception {
-    class MyVerticle extends AbstractVerticle {
+    class MyVerticle extends VerticleBase {
       Context ctx;
       @Override
-      public void start() {
+      public Future<?> start() {
         ctx = context;
         if (worker) {
           assertTrue(ctx.isWorkerContext());
@@ -2569,21 +2746,22 @@ public class NetTest {
             assertSame(thr, Thread.currentThread());
           }
         });
-        server.listen(testAddress).onComplete(onSuccess(s -> {
-          assertSame(ctx, context);
-          if (!worker) {
-            assertSame(thr, Thread.currentThread());
-          }
-          client = vertx.createNetClient(new NetClientOptions());
-          client
-            .connect(testAddress)
-            .onComplete(onSuccess(sock -> {
+        return server
+          .listen(testAddress)
+          .compose(s -> {
+            assertSame(ctx, context);
+            if (!worker) {
+              assertSame(thr, Thread.currentThread());
+            }
+            client = vertx.createNetClient(new NetClientOptions());
+            return client.connect(testAddress);
+          })
+          .compose(sock -> {
             assertSame(ctx, context);
             if (!worker) {
               assertSame(thr, Thread.currentThread());
             }
             Buffer buff = TestUtils.randomBuffer(10000);
-            sock.write(buff);
             Buffer brec = Buffer.buffer();
             sock.handler(rec -> {
               assertSame(ctx, context);
@@ -2595,13 +2773,13 @@ public class NetTest {
                 checkpoint.succeed();
               }
             });
-          }));
-        }));
+            return sock.write(buff);
+          });
       }
     }
     MyVerticle verticle = new MyVerticle();
     ThreadingModel threadingModel = worker ? ThreadingModel.WORKER : ThreadingModel.EVENT_LOOP;
-    vertx.deployVerticle(verticle, new DeploymentOptions().setThreadingModel(threadingModel));
+    vertx.deployVerticle(verticle, new DeploymentOptions().setThreadingModel(threadingModel)).await();
   }
 
   @Test
@@ -2650,74 +2828,75 @@ public class NetTest {
   }
 
   @Test
-  public void testMultipleServerClose(Checkpoint checkpoint) {
+  public void testMultipleServerClose() {
     this.server = vertx.createNetServer();
     // We assume the endHandler and the close completion handler are invoked in the same context task
     ThreadLocal stack = new ThreadLocal();
     stack.set(true);
-    server.close().onComplete(ar1 -> {
-//      assertNull(stack.get());
-//      assertTrue(Vertx.currentContext().isEventLoopContext());
-      server.close().onComplete(ar2 -> {
-        server.close().onComplete(ar3 -> {
-          checkpoint.succeed();
-        });
-      });
-    });
+    server
+      .close()
+      .compose(v -> {
+//        assertNull(stack.get());
+//        assertTrue(Vertx.currentContext().isEventLoopContext());
+        return server.close();
+      })
+      .compose(v -> server.close())
+      .await();
   }
 
   @Test
   public void testInWorker(Checkpoint checkpoint1, Checkpoint checkpoint2) {
-    vertx.deployVerticle(new AbstractVerticle() {
-      @Override
-      public void start() throws Exception {
+    ContextInternal context = ((VertxInternal) vertx).createWorkerContext();
+    context.<Void>future(p -> {
+      assertTrue(Vertx.currentContext().isWorkerContext());
+      assertTrue(Context.isOnWorkerThread());
+      assertSame(context, Vertx.currentContext());
+      NetServer server1 = vertx.createNetServer();
+      server1.connectHandler(conn -> {
         assertTrue(Vertx.currentContext().isWorkerContext());
         assertTrue(Context.isOnWorkerThread());
-        final Context context = Vertx.currentContext();
-        NetServer server1 = vertx.createNetServer();
-        server1.connectHandler(conn -> {
+        assertSame(context, Vertx.currentContext());
+        conn.handler(buff -> {
           assertTrue(Vertx.currentContext().isWorkerContext());
           assertTrue(Context.isOnWorkerThread());
           assertSame(context, Vertx.currentContext());
-          conn.handler(buff -> {
-            assertTrue(Vertx.currentContext().isWorkerContext());
-            assertTrue(Context.isOnWorkerThread());
-            assertSame(context, Vertx.currentContext());
-            conn.write(buff);
-          });
-          conn.closeHandler(v -> {
-            assertTrue(Vertx.currentContext().isWorkerContext());
-            assertTrue(Context.isOnWorkerThread());
-            assertSame(context, Vertx.currentContext());
-            checkpoint1.succeed();
-          });
-          conn.endHandler(v -> {
-            assertTrue(Vertx.currentContext().isWorkerContext());
-            assertTrue(Context.isOnWorkerThread());
-            assertSame(context, Vertx.currentContext());
-            checkpoint2.succeed();
-          });
-        }).listen(testAddress).onComplete(onSuccess(s -> {
+          conn.write(buff);
+        });
+        conn.closeHandler(v -> {
           assertTrue(Vertx.currentContext().isWorkerContext());
           assertTrue(Context.isOnWorkerThread());
           assertSame(context, Vertx.currentContext());
-          NetClient client = vertx.createNetClient();
-          client.connect(testAddress)
-            .onComplete(onSuccess(res -> {
+          checkpoint1.succeed();
+        });
+        conn.endHandler(v -> {
+          assertTrue(Vertx.currentContext().isWorkerContext());
+          assertTrue(Context.isOnWorkerThread());
+          assertSame(context, Vertx.currentContext());
+          checkpoint2.succeed();
+        });
+      });
+      server1
+        .listen(testAddress)
+        .compose(s -> {
+          assertTrue(Vertx.currentContext().isWorkerContext());
+          assertTrue(Context.isOnWorkerThread());
+          assertSame(context, Vertx.currentContext());
+          return client.connect(testAddress);
+        })
+        .compose(res -> {
+          assertTrue(Vertx.currentContext().isWorkerContext());
+          assertTrue(Context.isOnWorkerThread());
+          assertSame(context, Vertx.currentContext());
+          res.handler(buff -> {
             assertTrue(Vertx.currentContext().isWorkerContext());
             assertTrue(Context.isOnWorkerThread());
             assertSame(context, Vertx.currentContext());
-            res.write("foo");
-            res.handler(buff -> {
-              assertTrue(Vertx.currentContext().isWorkerContext());
-              assertTrue(Context.isOnWorkerThread());
-              assertSame(context, Vertx.currentContext());
-              res.close();
-            });
-          }));
-        }));
-      }
-    }, new DeploymentOptions().setThreadingModel(ThreadingModel.WORKER));
+            res.close();
+          });
+          return res.write("foo");
+        })
+        .onComplete(p);
+    }).await();
   }
 
   @Test
@@ -2755,7 +2934,7 @@ public class NetTest {
             checkpoint.succeed();
           }
         });
-        so.write(TestUtils.randomBuffer(256));
+        so.write(TestUtils.randomBuffer(256)).await();
       }
       checkpoint.awaitSuccess();
     } finally {
@@ -2855,7 +3034,7 @@ public class NetTest {
   }
 
   @Test
-  public void testHostVerificationHttpsNotMatching(Checkpoint checkpoint) {
+  public void testHostVerificationHttpsNotMatching() {
     NetServerOptions options = new NetServerOptions()
             .setPort(1234)
             .setHost("localhost")
@@ -2871,13 +3050,11 @@ public class NetTest {
     server.connectHandler(sock -> {
 
     });
-    server
-      .listen()
-      .compose(v -> client.connect(1234, "localhost"))
-      .onComplete(TestUtils.onFailure(err -> {
-      //Should not be able to connect
-      checkpoint.succeed();
-    }));
+    server.listen().await();
+    //Should not be able to connect
+    assertThat(client.connect(1234, "localhost"))
+      .isFailure()
+      .await();
   }
 
   // this test sets HostnameVerification but also trustAll, it fails if hostname is
@@ -2938,16 +3115,14 @@ public class NetTest {
     server.connectHandler(sock -> {
     });
     server.listen().await();
-    try {
-      consumer.apply(client).await();
-      fail();
-    } catch (Exception err) {
-      assertTrue(err.getMessage().contains("Missing hostname verification algorithm"));
-    }
+    Throwable err = assertThat(consumer.apply(client))
+      .isFailure()
+      .await();
+    assertTrue(err.getMessage().contains("Missing hostname verification algorithm"));
   }
 
   @Test
-  public void testMissingClientSSLOptions(Checkpoint checkpoint) throws Exception {
+  public void testMissingClientSSLOptions() throws Exception {
     server = vertx.createNetServer(new NetServerOptions()
         .setSsl(true)
         .setKeyCertOptions(Cert.SERVER_JKS.get()))
@@ -2955,10 +3130,10 @@ public class NetTest {
         fail();
       });
     startServer(testAddress);
-    client.connect(new ConnectOptions().setPort(8443).setHost("localhost").setSsl(true)).onComplete(TestUtils.onFailure(err -> {
-      assertTrue(err.getMessage().contains("ClientSSLOptions"));
-      checkpoint.succeed();
-    }));
+    Throwable err = assertThat(client.connect(new ConnectOptions().setPort(8443).setHost("localhost").setSsl(true)))
+      .isFailure()
+      .await();
+    assertTrue(err.getMessage().contains("ClientSSLOptions"));
   }
 
   @Test
@@ -3068,6 +3243,39 @@ public class NetTest {
   }
 
   /**
+   * Same as {@link #testUpgradeSSLWithSocks5Proxy()} but through an HTTPS proxy: the connection to
+   * the proxy itself (leg 1) is TLS, and {@code upgradeToSsl} then establishes a second, nested TLS
+   * to the origin (leg 2). Guards the relative ordering of the two SslHandlers in the pipeline.
+   */
+  @Test
+  public void testUpgradeSSLWithHttpsConnectProxy() throws Exception {
+    NetServerOptions options = new NetServerOptions()
+        .setPort(1234)
+        .setHost("localhost")
+        .setSsl(true)
+        .setKeyCertOptions(Cert.SERVER_JKS_ROOT_CA.get());
+    server = vertx.createNetServer(options);
+    server.connectHandler(sock -> {
+
+    });
+
+    NetClientOptions clientOptions = new NetClientOptions()
+        .setHostnameVerificationAlgorithm("HTTPS")
+        .setProxyOptions(new ProxyOptions().setType(ProxyType.HTTPS).setHost("localhost").setPort(13128)
+          .setSslOptions(new ClientSSLOptions().setTrustOptions(Trust.SERVER_JKS.get())))
+        .setTrustOptions(Trust.SERVER_JKS_ROOT_CA.get());
+    client = vertx.createNetClient(clientOptions);
+    proxy = new HttpProxy().ssl(Cert.SERVER_JKS.get());
+    proxy.start(vertx);
+    server.listen().await();
+    client.connect(1234, "localhost")
+      .compose(NetSocket::upgradeToSsl)
+      .await();
+    // make sure we have gone through the proxy
+    assertEquals("localhost:1234", proxy.getLastUri());
+  }
+
+  /**
    * test http connect proxy for accessing a arbitrary server port
    * note that this may not work with a "real" proxy since there are usually access rules defined
    * that limit the target host and ports (e.g. connecting to localhost or to port 25 may not be allowed)
@@ -3081,6 +3289,27 @@ public class NetTest {
 
     });
     proxy = new HttpProxy();
+    proxy.start(vertx);
+    server.listen(1234, "localhost").await();
+    client.connect(1234, "localhost").await();
+    // make sure we have gone through the proxy
+    assertEquals("localhost:1234", proxy.getLastUri());
+  }
+
+  /**
+   * Same as {@link #testWithHttpConnectProxy()} but the connection to the proxy itself is over TLS
+   * (an {@link ProxyType#HTTPS} proxy).
+   */
+  @Test
+  public void testWithHttpsConnectProxy() throws Exception {
+    NetClientOptions clientOptions = new NetClientOptions()
+        .setProxyOptions(new ProxyOptions().setType(ProxyType.HTTPS).setHost("localhost").setPort(13128)
+          .setSslOptions(new ClientSSLOptions().setTrustOptions(Trust.SERVER_JKS.get())));
+    NetClient client = vertx.createNetClient(clientOptions);
+    server.connectHandler(sock -> {
+
+    });
+    proxy = new HttpProxy().ssl(Cert.SERVER_JKS.get());
     proxy.start(vertx);
     server.listen(1234, "localhost").await();
     client.connect(1234, "localhost").await();
@@ -3194,14 +3423,10 @@ public class NetTest {
       .connectHandler(so -> fail())
       .listen()
       .await();
-    try {
-      client
-        .connect(DEFAULT_HTTPS_PORT, "127.0.0.1")
-        .compose(NetSocket::upgradeToSsl)
-        .await();
-      fail();
-    } catch (Exception expected) {
-    }
+    NetSocket so = client.connect(DEFAULT_HTTPS_PORT, "127.0.0.1").await();
+    assertThat(so.upgradeToSsl())
+      .isFailure()
+      .await();
   }
 
   /**
@@ -3232,11 +3457,11 @@ public class NetTest {
       .connectHandler(ns -> {})
       .listen()
       .await();
-    try {
-      connect.get().compose(ns -> ns.upgradeToSsl()).await();
-    } catch (Exception err) {
-      assertTrue(err.getMessage().contains("Missing SSL options"));
-    }
+    NetSocket ns = connect.get().await();
+    Throwable err = assertThat(ns.upgradeToSsl())
+      .isFailure()
+      .await();
+    assertTrue(err.getMessage().contains("Missing SSL options"));
   }
 
   @Test
@@ -3249,14 +3474,10 @@ public class NetTest {
     server.connectHandler(ns -> {
       latch.countDown();
     }).listen().await();
-    try {
-      client
-        .connect(DEFAULT_HTTPS_PORT, DEFAULT_HTTPS_HOST)
-        .compose(NetSocket::upgradeToSsl)
-        .await();
-      fail();
-    } catch (Exception expected) {
-    }
+    NetSocket socket = client.connect(DEFAULT_HTTPS_PORT, DEFAULT_HTTPS_HOST).await();
+    assertThat(socket.upgradeToSsl())
+      .isFailure()
+      .await();
     ClientSSLOptions sslOptions = new ClientSSLOptions().setHostnameVerificationAlgorithm("").setTrustOptions(Trust.SERVER_JKS.get());
     client
       .connect(DEFAULT_HTTPS_PORT, DEFAULT_HTTPS_HOST)
@@ -3289,11 +3510,11 @@ public class NetTest {
       so.close();
     });
     startServer();
-    vertx.deployVerticle(new AbstractVerticle() {
-      @Override
-      public void start() {
-        NetClient client = vertx.createNetClient();
-        client.connect(testAddress).onComplete(onSuccess(so ->{
+    ContextInternal context = ((VertxInternal) vertx).createWorkerContext();
+    context
+      .<NetSocket>future(p -> client
+        .connect(testAddress)
+        .peek(so -> {
           assertTrue(Context.isOnWorkerThread());
           Buffer received = Buffer.buffer();
           so.handler(buff -> {
@@ -3309,10 +3530,9 @@ public class NetTest {
           } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
           }
-        }));
-
-      }
-    }, new DeploymentOptions().setThreadingModel(ThreadingModel.WORKER));
+        })
+        .onComplete(p))
+      .await();
   }
 
   @Test
@@ -3344,8 +3564,8 @@ public class NetTest {
       }
     }, new DeploymentOptions().setThreadingModel(ThreadingModel.WORKER)).await();
     NetSocket so = client.connect(testAddress).await();
-    so.write(expected);
-    so.close();
+    so.write(expected).await();
+    so.close().await();
   }
 
   @Test
@@ -3400,18 +3620,18 @@ public class NetTest {
   }
 
   @Test
-  public void testNetClientInternal(Checkpoint checkpoint1, Checkpoint checkpoint2) throws Exception {
-    testNetClientInternal_(checkpoint1, checkpoint2, new HttpServerOptions().setHost("localhost").setPort(1234), false);
+  public void testNetClientInternal(Checkpoint checkpoint) throws Exception {
+    testNetClientInternal_(checkpoint, new HttpServerOptions().setHost("localhost").setPort(1234), false);
   }
 
   @Test
-  public void testNetClientInternalTLS(Checkpoint checkpoint1, Checkpoint checkpoint2) throws Exception {
+  public void testNetClientInternalTLS(Checkpoint checkpoint) throws Exception {
     client = vertx.createNetClient(new NetClientOptions()
       .setSsl(true)
       .setHostnameVerificationAlgorithm("")
       .setTrustOptions(Trust.SERVER_JKS.get())
     );
-    testNetClientInternal_(checkpoint1, checkpoint2, new HttpServerOptions()
+    testNetClientInternal_(checkpoint, new HttpServerOptions()
       .setHost("localhost")
       .setPort(1234)
       .setSsl(true)
@@ -3422,7 +3642,7 @@ public class NetTest {
   // configuration options.
   // This is currently done by casing to NetClientImpl and calling setSuppliedSSLContext().
   @Test
-  public void testNetClientInternalTLSWithSuppliedSSLContext(Checkpoint checkpoint1, Checkpoint checkpoint2) throws Exception {
+  public void testNetClientInternalTLSWithSuppliedSSLContext(Checkpoint checkpoint) throws Exception {
     Buffer trust = vertx.fileSystem().readFileBlocking(Trust.SERVER_JKS.get().getPath());
 
     TrustManagerFactory tmFactory;
@@ -3456,21 +3676,21 @@ public class NetTest {
         }
       }));
 
-    testNetClientInternal_(checkpoint1, checkpoint2, new HttpServerOptions()
+    testNetClientInternal_(checkpoint, new HttpServerOptions()
       .setHost("localhost")
       .setPort(1234)
       .setSsl(true)
       .setKeyCertOptions(Cert.SERVER_JKS.get()), true);
   }
 
-  private void testNetClientInternal_(Checkpoint checkpoint1, Checkpoint checkpoint2, HttpServerOptions options, boolean expectSSL) throws Exception {
+  private void testNetClientInternal_(Checkpoint checkpoint, HttpServerOptions options, boolean expectSSL) throws Exception {
     HttpServer server = vertx.createHttpServer(options);
     server.requestHandler(req -> {
       req.response().end("Hello World"); });
     server.listen().await();
     client
       .connect(1234, "localhost")
-      .onComplete(onSuccess(so -> {
+      .compose(so -> {
         NetSocketInternal soInt = (NetSocketInternal) so;
         assertEquals(expectSSL, soInt.isSsl());
         ChannelHandlerContext chctx = soInt.channelHandlerContext();
@@ -3493,16 +3713,15 @@ public class NetTest {
               String val = content.toString(StandardCharsets.UTF_8);
               assertTrue(content.release());
               assertEquals("Hello World", val);
-              checkpoint1.succeed();
+              checkpoint.succeed();
               break;
             default:
               fail();
           }
         });
-        soInt
-          .writeMessage(new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/somepath"))
-          .onComplete(checkpoint2);
-      }));
+        return soInt.writeMessage(new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/somepath"));
+      })
+      .await();
   }
 
   @Test
@@ -3542,7 +3761,7 @@ public class NetTest {
         assertEquals(1, byteBuf.refCnt());
         soi
           .writeMessage(msg)
-          .andThen(ar -> assertEquals(0, byteBuf.refCnt()))
+          .peek(v -> assertEquals(0, byteBuf.refCnt()))
           .onComplete(checkpoint1);
       });
     });
@@ -3557,7 +3776,7 @@ public class NetTest {
       assertEquals(0, byteBuf.refCnt());
       checkpoint2.succeed();
     });
-    soi.write(Buffer.buffer("Hello World"));
+    soi.write(Buffer.buffer("Hello World")).await();
     // soi.messageHandler(msg -> fail("Unexpected"));
   }
 
@@ -3573,9 +3792,10 @@ public class NetTest {
     ChannelHandlerContext ctx = soi.channelHandlerContext();
     ChannelPipeline pipeline = ctx.pipeline();
     pipeline.remove(VertxHandler.class);
-    vertx.eventBus().request(id, "test").onComplete(TestUtils.onFailure(what -> {
-      ctx.close();
-    }));
+    assertThat(vertx.eventBus().request(id, "test"))
+      .isFailure()
+      .await();
+    ctx.close();
   }
 
   // We only do it for server, as client uses the same NetSocket implementation
@@ -3631,7 +3851,8 @@ public class NetTest {
     startServer();
     client
       .connect(testAddress)
-      .onComplete(onSuccess(so -> so.closeHandler(v -> checkpoint.succeed())));
+      .map(so -> so.closeHandler(v -> checkpoint.succeed()))
+      .await();
   }
 
   @Test
@@ -3645,43 +3866,35 @@ public class NetTest {
   }
 
   private void testIdleTimeoutSendChunkedFile(Checkpoint checkpoint, boolean idleOnServer) throws Exception {
-    int expected = 16 * 1024 * 1024; // We estimate this will take more than 200ms to transfer with a 1ms pause in chunks
-    File sent = TestUtils.tmpFile(".dat", expected);
-    AtomicReference<AsyncResult<Void>> sendResult = new AtomicReference<>();
-    AtomicReference<Integer> remaining = new AtomicReference<>();
+    int expected = 2 * 16 * 1024 * 1024; // We estimate this will take more than 200ms to transfer with a 1ms pause in chunks
+    File file = TestUtils.tmpFile(".dat", expected);
     AtomicLong now = new AtomicLong();
-    Runnable testChecker = () -> {
-      if (sendResult.get() != null && remaining.get() != null) {
-        if (remaining.get() > 0) {
-          // It might fail sometimes
-          assertTrue(sendResult.get().failed());
-        } else {
-          assertTrue(sendResult.get().succeeded());
-          assertTrue(System.currentTimeMillis() - now.get() > 200);
-        }
-        checkpoint.succeed();
-      }
-    };
     Consumer<NetSocket> sender = so -> {
-      so.sendFile(sent.getAbsolutePath()).onComplete(ar -> {
-        sendResult.set(ar);
-        testChecker.run();
+      ChannelPipeline pipeline = ((NetSocketInternal) so).channelHandlerContext().pipeline();
+      AtomicInteger sent = new AtomicInteger();
+      pipeline.addFirst(new ChannelOutboundHandlerAdapter() {
+        @Override
+        public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) throws Exception {
+          if (msg instanceof FileRegion) {
+            int len = (int)((FileRegion)msg).count();
+            promise.addListener((ChannelFutureListener) future -> {
+              if (future.isSuccess()) {
+                sent.addAndGet(len);
+              }
+            });
+          }
+          super.write(ctx, msg, promise);
+        }
       });
+      assertThat(so.sendFile(file.getAbsolutePath()))
+        .isFailure()
+        .peek(err -> assertTrue(sent.get() > 0))
+        .verify(checkpoint);
     };
     Consumer<NetSocket> receiver = so -> {
       now.set(System.currentTimeMillis());
-      int[] len = { 0 };
       so.handler(buff -> {
-        len[0] += buff.length();
         so.pause();
-        vertx.setTimer(1, id -> {
-          so.resume();
-        });
-      });
-      so.exceptionHandler(err -> fail(err.getMessage()));
-      so.endHandler(v -> {
-        remaining.set(expected - len[0]);
-        testChecker.run();
       });
     };
     server = vertx
@@ -3689,8 +3902,12 @@ public class NetTest {
       .connectHandler((idleOnServer ? sender : receiver)::accept);
     startServer();
     client = vertx.createNetClient(new NetClientOptions().setIdleTimeout(200).setIdleTimeoutUnit(TimeUnit.MILLISECONDS));
-    NetSocket so = client.connect(testAddress).await();
-    (idleOnServer ? receiver : sender).accept(so);
+    client
+      .connect(testAddress)
+      .peek(so -> {
+        (idleOnServer ? receiver : sender).accept(so);
+      })
+      .await();
   }
 
   @Test
@@ -3716,7 +3933,7 @@ public class NetTest {
     startServer();
     client
       .connect(testAddress, "localhost")
-      .onComplete(onSuccess(so -> {
+      .peek(so -> {
         so.pause();
         AtomicBoolean closed = new AtomicBoolean();
         AtomicBoolean ended = new AtomicBoolean();
@@ -3734,7 +3951,8 @@ public class NetTest {
           ended.set(true);
           checkpoint.succeed();
         });
-      }));
+      })
+      .await();
   }
 
   @Test
@@ -3777,12 +3995,14 @@ public class NetTest {
     });
     startServer();
 
-    client.connect(testAddress).onComplete(ar -> {
-      if (onClient) {
-        assertTrue(ar.failed());
-        checker.accept(ar.cause());
-      }
-    });
+    Future<NetSocket> connect = client.connect(testAddress);
+    if (onClient) {
+      checker.accept(assertThat(connect)
+        .isFailure()
+        .await());
+    } else {
+      connect.await();
+    }
   }
 
   @Test
@@ -3825,17 +4045,13 @@ public class NetTest {
     server.connectHandler(s -> {
     });
     startServer(testAddress);
-    try {
-      client.connect(testAddress)
-        .compose(so -> {
-          assertFalse(so.isSsl());
-          return so.upgradeToSsl();
-        }).await();
-      fail();
-    } catch (Exception err) {
-      assertTrue(err instanceof SSLException);
-      assertEquals("handshake timed out after 200ms", err.getMessage());
-    }
+    NetSocket so = client.connect(testAddress).await();
+    assertFalse(so.isSsl());
+    SSLException err = assertThat(so.upgradeToSsl())
+      .isFailure()
+      .asInstanceOf(SSLException.class)
+      .await();
+    assertEquals("handshake timed out after 200ms", err.getMessage());
   }
 
   protected void startServer(SocketAddress remoteAddress) throws Exception {
@@ -3851,9 +4067,9 @@ public class NetTest {
   }
 
   protected void startServer(SocketAddress remoteAddress, Context context, NetServer server) throws Exception {
-    Promise<Object> promise = Promise.promise();
-    context.runOnContext(v -> server.listen(remoteAddress).onComplete(promise));
-    promise.future().await();
+    ((ContextInternal) context)
+      .<NetServer>future(p -> server.listen(remoteAddress).onComplete(p))
+      .await();
   }
 
   @Test
@@ -3940,9 +4156,8 @@ public class NetTest {
       .connectHandler(u -> fail("Should not be called"));
     startServer();
     client.connect(proxy.getPort(), proxy.getHost())
-      .onComplete(onSuccess(so -> {
-        so.closeHandler(event -> checkpoint.succeed());
-      }));
+      .map(so -> so.closeHandler(event -> checkpoint.succeed()))
+      .await();
     try {
       checkpoint.awaitSuccess();
     } finally {
@@ -4194,13 +4409,12 @@ public class NetTest {
   }
 
   @Test
-  public void testConnectTimeout(Checkpoint checkpoint) {
+  public void testConnectTimeout() {
     client = vertx.createNetClient(new NetClientOptions().setConnectTimeout(1));
-    client.connect(1234, TestUtils.NON_ROUTABLE_HOST)
-      .onComplete(TestUtils.onFailure(err -> {
-        assertTrue(err instanceof ConnectTimeoutException);
-        checkpoint.succeed();
-      }));
+    assertThat(client.connect(1234, TestUtils.NON_ROUTABLE_HOST))
+      .isFailure()
+      .asInstanceOf(ConnectTimeoutException.class)
+      .await();
   }
 
   @Test
@@ -4219,16 +4433,15 @@ public class NetTest {
   }
 
   @Test
-  public void testConnectTimeoutOverride(Checkpoint checkpoint) {
+  public void testConnectTimeoutOverride() {
     client = vertx.createNetClient();
-    client.connect(new ConnectOptions()
+    assertThat(client.connect(new ConnectOptions()
         .setPort(1234)
         .setHost(TestUtils.NON_ROUTABLE_HOST)
-        .setTimeout(1))
-      .onComplete(TestUtils.onFailure(err -> {
-        assertTrue(err instanceof ConnectTimeoutException);
-        checkpoint.succeed();
-      }));
+        .setTimeout(1)))
+      .isFailure()
+      .asInstanceOf(ConnectTimeoutException.class)
+      .await();
   }
 
   @Test
@@ -4355,7 +4568,7 @@ public class NetTest {
     so.handler(buff -> {
       latch.countDown();
     });
-    so.write("hello");
+    so.write("hello").await();
     TestUtils.awaitLatch(latch);
     Future<Void> fut = server.shutdown(20, TimeUnit.SECONDS);
     assertWaitUntil(shutdown::get);
@@ -4377,7 +4590,7 @@ public class NetTest {
     AtomicBoolean closed = new AtomicBoolean();
     so.closeHandler(v -> closed.set(true));
     // Verify the socket still works
-    so.write("ping");
+    so.write("ping").await();
     assertWaitUntil(closed::get);
     fut.await();
   }
@@ -4432,7 +4645,7 @@ public class NetTest {
   }
 
   @Test
-  public void testCloseConnectionAndClient(Checkpoint checkpoint1, Checkpoint checkpoint2, Checkpoint checkpoint3, Checkpoint checkpoint4) {
+  public void testCloseConnectionAndClient(Checkpoint checkpoint1, Checkpoint checkpoint2) {
     server.connectHandler(so -> {
       so.closeHandler(v -> {
         checkpoint1.succeed();
@@ -4447,9 +4660,11 @@ public class NetTest {
         .compose(v -> so.close())
         .onComplete(checkpoint2);
     });
-    so.close().onComplete(checkpoint3);
-    client.close().onComplete(checkpoint4);
+    Future<Void> socketClose = so.close();
+    Future<Void> clientClose = client.close();
     trigger.complete();
+    socketClose.await();
+    clientClose.await();
   }
 
   @Test
@@ -4495,5 +4710,208 @@ public class NetTest {
     assertEquals(doesNotResolve, remove.hostName());
     assertEquals("127.0.0.1", remove.hostAddress());
     assertWaitUntil(() -> connects.get() == 1);
+  }
+
+  private void untilFull(NetSocket so, Runnable action, Runnable done) {
+    int count = 0;
+    while (so.writeQueueFull()) {
+      action.run();
+      count++;
+    }
+    if (count > 0) {
+      vertx.setTimer(1, v -> {
+        untilFull(so, action, done);
+      });
+    } else {
+      done.run();
+    }
+  }
+
+  @Test
+  public void testCloseUnwritableSocket(Checkpoint checkpoint1, Checkpoint checkpoint2) throws Exception {
+    AtomicBoolean closing = new AtomicBoolean();
+    AtomicBoolean closed = new AtomicBoolean();
+    server.connectHandler(so -> {
+      so.handler(chunk -> {
+        untilFull(so, () -> so.write(TestUtils.randomAlphaString(1024)), () -> {
+          so.closeHandler(v -> {
+            closed.set(true);
+            checkpoint1.succeed();
+          });
+          closing.set(true);
+          so
+            .close()
+            .onComplete(checkpoint2);
+        });
+      });
+    });
+    startServer();
+    NetSocket socket = client.connect(testAddress).await();
+    socket.pause();
+    socket.write("test").await();
+    TestUtils.assertWaitUntil(closing::get);
+    assertWaitUntil(closed::get);
+    socket.resume();
+  }
+
+  @Test
+  public void testCloseServerUnwritableSocket(Checkpoint checkpoint1, Checkpoint checkpoint2, Checkpoint checkpoint3) throws Exception {
+    AtomicBoolean closing = new AtomicBoolean();
+    AtomicBoolean closed = new AtomicBoolean();
+    server.connectHandler(so -> {
+      so.handler(chunk -> {
+        untilFull(so, () -> so.write(TestUtils.randomAlphaString(1024)), () -> {
+          so.write("LAST").onComplete(ar -> checkpoint3.succeed());
+          so.closeHandler(v -> {
+            closed.set(true);
+            checkpoint1.succeed();
+          });
+          closing.set(true);
+          server
+            .close()
+            .onComplete(checkpoint2);
+        });
+      });
+    });
+    startServer();
+    NetSocket socket = client.connect(testAddress).await();
+    socket.pause();
+    socket.write("test").await();
+    TestUtils.assertWaitUntil(closing::get);
+    TestUtils.assertWaitUntil(closed::get);
+  }
+
+  @Test
+  public void testFlushPendingWriteOnExceptionClose() throws Exception {
+    server.connectHandler(so -> {
+      so.exceptionHandler(err -> {});
+      so.handler(data -> {
+        VertxConnection conn = (VertxConnection) so;
+        // A response queued on the connection but not yet flushed (the state produced when a
+        // response is written while a read is in progress), then a pipeline failure that tears
+        // the connection down.
+        conn.unsafeWrite(Unpooled.copiedBuffer("pending-response", StandardCharsets.UTF_8), false);
+        conn.channelHandlerContext().pipeline().fireExceptionCaught(new RuntimeException("boom"));
+      });
+    });
+    startServer();
+    Buffer received = Buffer.buffer();
+    Promise<String> result = Promise.promise();
+    NetSocket socket = client.connect(testAddress).await();
+    socket.handler(received::appendBuffer);
+    socket.closeHandler(v -> result.tryComplete(received.toString()));
+    socket.exceptionHandler(result::tryFail);
+    socket.write("ping").await();
+    // With the fix the pending response is flushed before the connection closes; without it the
+    // client only sees the close (Netty discards the unflushed entry).
+    assertEquals("pending-response", result.future().await(20, TimeUnit.SECONDS));
+  }
+
+  @Ignore("Times out in CI")
+  @Test
+  public void testShutdownAcceptRace() {
+    assumeTrue(((VertxInternal)vertx).transport().getClass() != IoUringTransport.class);
+    for (int i = 0; i < 100; i++) {
+      NetServer s = vertx.createNetServer();
+      s.connectHandler(NetSocket::close);
+      s.listen(0).await();
+      int port = s.actualPort();
+      AtomicInteger connectCount = new AtomicInteger();
+      AtomicInteger closedCount = new AtomicInteger();
+      Future<Void> shutdownFuture = s.shutdown();
+      for (int t = 0; t < 4; t++) {
+        connectUntil(client, port, shutdownFuture, connectCount, closedCount);
+      }
+      shutdownFuture.await();
+      assertWaitUntil(() -> closedCount.get() == connectCount.get());
+    }
+  }
+
+  private void connectUntil(NetClient client, int port, Future<Void> stop, AtomicInteger connectCount, AtomicInteger closedCount) {
+    if (!stop.isComplete()) {
+      client.connect(port, "localhost").onComplete(ar -> {
+        if (ar.succeeded()) {
+          connectCount.incrementAndGet();
+          ar.result().closeHandler(v -> closedCount.incrementAndGet());
+        }
+        connectUntil(client, port, stop, connectCount, closedCount);
+      });
+    }
+  }
+
+  @Test
+  public void testSslContextCaching() throws Exception {
+
+    Assume.assumeTrue(testAddress.isInetSocket());
+
+    server = vertx.createNetServer(new NetServerOptions().setSsl(true).setKeyCertOptions(Cert.SERVER_JKS.get()));
+    server.connectHandler(connection -> {
+
+    });
+
+    startServer(testAddress);
+
+    SocketAddress address = SocketAddress.inetSocketAddress(testAddress.port(), "host1");
+
+    client.connect(new ConnectOptions()
+      .setRemoteAddress(address
+      ).setSsl(true)
+      .setSslOptions(new ClientSSLOptions()
+        .setTrustOptions(Trust.SERVER_JKS.get())
+        .setHostnameVerificationAlgorithm(""))).await();
+
+    Throwable e = assertThat(client.connect(new ConnectOptions()
+        .setRemoteAddress(address
+        ).setSsl(true)
+        .setSslOptions(new ClientSSLOptions()
+          .setTrustOptions(Trust.SERVER_JKS.get())
+          .setHostnameVerificationAlgorithm("HTTPS"))))
+      .isFailure()
+      .await();
+    assertEquals(SSLHandshakeException.class, e.getClass());
+  }
+
+  @Test
+  public void testWriteResult(Checkpoint checkpoint) throws Exception {
+    server.connectHandler(so -> {
+      NetSocketInternal sock = (NetSocketInternal) so;
+      sock.handler(chunk -> {
+        while (true) {
+          WriteResult writeResult = sock.write(chunk);
+          if (!writeResult.isWritable()) {
+            writeResult.drainHandler(v -> {
+              checkpoint.succeed();
+            });
+            break;
+          }
+        }
+      });
+    });
+    startServer();
+    NetSocket socket = client.connect(testAddress).await();
+    socket.write("test").await();
+  }
+
+  @Test
+  public void testWriteResultClose(Checkpoint checkpoint) throws Exception {
+    server.connectHandler(so -> {
+      NetSocketInternal sock = (NetSocketInternal) so;
+      sock.handler(chunk -> {
+        while (true) {
+          WriteResult writeResult = sock.write(chunk);
+          if (!writeResult.isWritable()) {
+            writeResult.disposeHandler(v -> {
+              checkpoint.succeed();
+            });
+            break;
+          }
+        }
+        sock.close();
+      });
+    });
+    startServer();
+    NetSocket socket = client.connect(testAddress).await();
+    socket.pause();
+    socket.write("test").await();
   }
 }

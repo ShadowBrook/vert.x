@@ -25,7 +25,7 @@ import io.vertx.core.http.impl.headers.HttpRequestHeaders;
 import io.vertx.core.http.impl.headers.HttpResponseHeaders;
 import io.vertx.core.http.impl.observability.ClientStreamObserver;
 import io.vertx.core.internal.ContextInternal;
-import io.vertx.core.internal.quic.QuicStreamInternal;
+import io.vertx.core.internal.net.QuicStreamInternal;
 
 import java.util.Map;
 
@@ -95,7 +95,12 @@ public class Http3ClientStream extends Http3Stream<Http3ClientStream, Http3Clien
   @Override
   protected void handleEnd() {
     endReceived = true;
-    super.handleEnd();
+    if (isHeadersReceived()) {
+      super.handleEnd();
+    } else {
+      // The stream ended before the response head was received
+      handleException(HttpUtils.STREAM_CLOSED_EXCEPTION);
+    }
   }
 
   @Override
@@ -123,8 +128,12 @@ public class Http3ClientStream extends Http3Stream<Http3ClientStream, Http3Clien
   }
 
   @Override
-  public Future<Void> writeHead(HttpRequestHead request, boolean chunked, Buffer chunk, boolean end, StreamPriority priority, boolean connect) {
+  public Http3ClientStream head(HttpRequestHead request) {
+    if (head != null) {
+      throw new IllegalStateException("Head already set");
+    }
     HttpRequestHeaders headers = ((HttpRequestHeaders)request.headers());
+    headers.remove(io.vertx.core.http.HttpHeaders.TRANSFER_ENCODING);
     headers.authority(request.authority);
     headers.method(request.method);
     headers.trace(request.traceOperation);
@@ -133,7 +142,8 @@ public class Http3ClientStream extends Http3Stream<Http3ClientStream, Http3Clien
       headers.scheme("https");
     }
     headers.prepare();
-    return writeHeaders(headers, chunk, end);
+    head = headers;
+    return this;
   }
 
   @Override
